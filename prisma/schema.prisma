@@ -147,11 +147,21 @@ model Meeting {
   linkedAt     DateTime? @map("linked_at")
   lintHash     String?   @map("lint_hash")
 
+  // Optional link to ONE calendar occurrence (CalDAV or local agent event).
+  // DB-only — never written to note frontmatter. calendarEventStartAt pins the
+  // exact occurrence of a recurring series; calendarEventSummary is kept for
+  // display resilience when the event later leaves the calendar.
+  calendarEventUid     String?   @map("calendar_event_uid")
+  calendarEventStartAt DateTime? @map("calendar_event_start_at")
+  calendarEventSource  String?   @map("calendar_event_source")
+  calendarEventSummary String?   @map("calendar_event_summary")
+
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
   @@index([meetingDate])
   @@index([meetingType])
+  @@index([calendarEventUid])
   @@map("meetings")
 }
 

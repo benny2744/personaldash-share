@@ -6,7 +6,8 @@ import { useSidebarCollapsed } from './MobileNavContext';
 export default function AppShell({ children }) {
   const { collapsed } = useSidebarCollapsed();
   const pathname = usePathname();
-  const isChat = pathname === '/chat' || pathname?.startsWith('/chat/');
+  const isChat = pathname === '/chat' || pathname?.startsWith('/chat/') ||
+    pathname === '/chat-native' || pathname?.startsWith('/chat-native/');
   const isHermesFrame = pathname === '/hermes-frame';
   const isOpencodeFrame = pathname === '/opencode-frame';
   const isTerminal = pathname === '/terminal';

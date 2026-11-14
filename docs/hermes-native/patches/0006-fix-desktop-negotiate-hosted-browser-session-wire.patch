@@ -1,0 +1,172 @@
+From 7792e1ea7fba8d6719f3712df173303f724a4d23 Mon Sep 17 00:00:00 2001
+From: WorkDash Contributors <workdash@example.com>
+Date: Sat, 14 Nov 2026 17:57:04 +0800
+Subject: [PATCH] fix(desktop): negotiate hosted browser session wire
+
+A browser native dial still protects its one-use ticket in the WebSocket subprotocol, but now waits for gateway.ready before choosing canonical or legacy session parameters. Private native dials remain canonical by provenance and ready immediately. This lets the hosted shell create sessions on a standalone dashboard backend without dropping canonical retry identity on authority backends.
+
+Regression coverage proves no create is sent before readiness and checks both wire selections. Desktop API + native shell tests: 218 passed.
+---
+ apps/desktop/src/api/client.ts                |  9 +++-
+ apps/desktop/src/api/dial-readiness.ts        |  9 ++--
+ .../api/remote-canonical-negotiation.test.ts  | 46 +++++++++++++++++++
+ apps/desktop/src/lib/browser-connection.ts    |  5 +-
+ .../src/lib/browser-desktop-bridge.test.ts    |  4 +-
+ apps/desktop/src/lib/browser-transport.ts     |  4 +-
+ 6 files changed, 65 insertions(+), 12 deletions(-)
+
+diff --git a/apps/desktop/src/api/client.ts b/apps/desktop/src/api/client.ts
+index bca97e4e..02ecd4e1 100644
+--- a/apps/desktop/src/api/client.ts
++++ b/apps/desktop/src/api/client.ts
+@@ -1,4 +1,5 @@
+ import {
++  BROWSER_NATIVE_DIAL,
+   type ConnectionState,
+   type GatewayEvent,
+   type GatewayEventName,
+@@ -354,7 +355,8 @@ export class HermesGateway extends JsonRpcGatewayClient {
+   override async connect(wsUrl: string): Promise<void> {
+     if (this.connectionState === 'open' || this.connectionState === 'connecting') { return this.readiness.promise }
+     const generation = ++this.connectionGeneration
+-    this.nativeDial = new URL(wsUrl).searchParams.has('native_dial')
++    const nativeDial = new URL(wsUrl).searchParams.get('native_dial')
++    this.nativeDial = nativeDial !== null
+     this.canonical = this.nativeDial
+     this.attached.clear()
+     this.deliveredPrompts.clear()
+@@ -365,7 +367,10 @@ export class HermesGateway extends JsonRpcGatewayClient {
+     this.reconciledEpochs.clear()
+     this.parkedFrames.clear()
+ 
+-    const ready = this.readiness.begin(generation, this.nativeDial)
++    // A private native socket is canonical by provenance. A hosted browser uses the same marker to
++    // protect its one-use ticket, but its dashboard may be a legacy standalone backend: wait for
++    // gateway.ready instead of sending a canonical create before that backend can advertise itself.
++    const ready = this.readiness.begin(generation, this.nativeDial && nativeDial !== BROWSER_NATIVE_DIAL)
+ 
+     try {
+       // The transport's own rejection names a dial that never opened (#41566); readiness only
+diff --git a/apps/desktop/src/api/dial-readiness.ts b/apps/desktop/src/api/dial-readiness.ts
+index ce52f5a6..5e895058 100644
+--- a/apps/desktop/src/api/dial-readiness.ts
++++ b/apps/desktop/src/api/dial-readiness.ts
+@@ -1,7 +1,8 @@
+-// Session-wire readiness for HermesGateway's dials. A native dial is canonical by provenance and
+-// ready at once; a public dial is ready at the first `gateway.ready` its own socket delivers. The
+-// gate owns each dial's settle, its timeout, the `open` it holds back from state subscribers, and
+-// a request's cancellable wait; HermesGateway connects it to its transport events.
++// Session-wire readiness for HermesGateway's dials. A private native dial is canonical by
++// provenance and ready at once; public and hosted-browser dials wait for the first `gateway.ready`
++// their own socket delivers. The gate owns each dial's settle, its timeout, the `open` it holds
++// back from state subscribers, and a request's cancellable wait; HermesGateway connects it to its
++// transport events.
+ import type { ConnectionState } from '@hermes/shared'
+ 
+ import { TimeoutError } from '@/lib/with-timeout'
+diff --git a/apps/desktop/src/api/remote-canonical-negotiation.test.ts b/apps/desktop/src/api/remote-canonical-negotiation.test.ts
+index e5ba284e..038a9329 100644
+--- a/apps/desktop/src/api/remote-canonical-negotiation.test.ts
++++ b/apps/desktop/src/api/remote-canonical-negotiation.test.ts
+@@ -50,6 +50,52 @@ test('a public authenticated canonical gateway retains the attached profile and
+   }
+ })
+ 
++test.each([
++  [{}, 'legacy'],
++  [{ session_authority: true }, 'canonical']
++] as const)('a hosted browser waits for readiness; %j selects the %s create wire', async (advertisement, wire) => {
++  const server = await listen()
++  const creates: Record<string, unknown>[] = []
++  let announceReady = () => {}
++  server.on('connection', (socket: FixtureSocket) => {
++    announceReady = () => socket.send(readyFrame(advertisement))
++    socket.on('message', bytes => {
++      const frame = JSON.parse(bytes.toString())
++
++      if (frame.method === 'session.create') { creates.push(frame.params) }
++      reply(socket, frame, frame.method === 'session.create' ? { session_id: 's', stored_session_id: 's' } : {})
++    })
++  })
++  const client = new HermesGateway()
++  const opened = transportOpened(client)
++  const connected = client.connect(`${publicUrl(server)}&native_dial=browser`)
++
++  try {
++    await opened
++    const creating = client.request('session.create', {
++      source: 'desktop', profile: 'default', cols: 96, fast: false, request_id: 'intent'
++    })
++    await new Promise(resolve => setTimeout(resolve, 20))
++    expect(creates).toEqual([])
++
++    announceReady()
++    await connected
++    await creating
++    expect(client.sessionWire).toBe(wire)
++    expect(creates).toHaveLength(1)
++
++    if (wire === 'legacy') {
++      expect(creates[0]).toMatchObject({ source: 'desktop', profile: 'default', cols: 96, fast: false })
++      expect(creates[0]).not.toHaveProperty('request_id')
++    } else {
++      expect(creates[0]).toMatchObject({ source: 'gui', profile: 'default', request_id: 'intent', service_tier: 'normal' })
++      expect(creates[0]).not.toHaveProperty('cols')
++    }
++  } finally {
++    await shut(client, server)
++  }
++})
++
+ test.each([{}, { session_authority: false }, { session_authority: 'true' }])('a reconnect resets protocol selection for a non-canonical advertisement %j', async advertisement => {
+   const server = await listen()
+   const creates: Record<string, unknown>[] = []
+diff --git a/apps/desktop/src/lib/browser-connection.ts b/apps/desktop/src/lib/browser-connection.ts
+index ef57539e..48c20a1d 100644
+--- a/apps/desktop/src/lib/browser-connection.ts
++++ b/apps/desktop/src/lib/browser-connection.ts
+@@ -60,8 +60,9 @@ function connectionFor(
+     source: 'settings',
+     token: bootstrap.token,
+     windowButtonPosition: null,
+-    // The serving gateway's canonical socket: credential-free here, every dial mints its own
+-    // ticket (getGatewayWsUrl). `native_dial` selects the canonical contract.
++    // The serving gateway's socket: credential-free here, every dial mints its own ticket
++    // (getGatewayWsUrl). `native_dial` protects the ticket in a subprotocol; gateway.ready
++    // negotiates whether this backend speaks the canonical or legacy session contract.
+     wsUrl: gatewaySocketUrl(bootstrap, profile)
+   }
+ }
+diff --git a/apps/desktop/src/lib/browser-desktop-bridge.test.ts b/apps/desktop/src/lib/browser-desktop-bridge.test.ts
+index 61261067..44e0c121 100644
+--- a/apps/desktop/src/lib/browser-desktop-bridge.test.ts
++++ b/apps/desktop/src/lib/browser-desktop-bridge.test.ts
+@@ -164,8 +164,8 @@ describe('browser-hosted Desktop bridge', () => {
+     const firstUrl = new URL(wsUrl(first))
+     const secondUrl = new URL(wsUrl(second))
+     expect(firstUrl.pathname).toBe('/hermes/api/ws')
+-    // native_dial: the client speaks the gateway's canonical contract and moves the ticket into
+-    // the socket's subprotocol.
++    // native_dial moves the ticket into the socket's subprotocol; gateway.ready selects the
++    // backend's canonical or legacy session contract.
+     expect(firstUrl.searchParams.get('native_dial')).toBe('browser')
+     expect(firstUrl.searchParams.get('ticket')).toBe('ticket-one')
+     expect(firstUrl.searchParams.has('token')).toBe(false)
+diff --git a/apps/desktop/src/lib/browser-transport.ts b/apps/desktop/src/lib/browser-transport.ts
+index d8f73923..54293f46 100644
+--- a/apps/desktop/src/lib/browser-transport.ts
++++ b/apps/desktop/src/lib/browser-transport.ts
+@@ -283,8 +283,8 @@ export type AudioSocketPath = '/api/audio/speak-stream' | '/api/audio/transcribe
+ 
+ /**
+  * Socket *path*'s URL for one dial, carrying a ticket minted for it alone; a failed mint is the
+- * reason to show. The gateway socket's mint also checks *profile*, and its `native_dial` makes the
+- * client speak the gateway's canonical contract and move the ticket into the socket's subprotocol.
++ * reason to show. The gateway socket's mint also checks *profile*, and its `native_dial` moves the
++ * ticket into the socket's subprotocol. The client learns the session wire from `gateway.ready`.
+  */
+ export async function ticketedWebsocketUrl(
+   bootstrap: BrowserBootstrap,
+-- 
+2.43.0
+

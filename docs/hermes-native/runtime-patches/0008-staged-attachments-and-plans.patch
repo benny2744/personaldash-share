@@ -1,0 +1,101 @@
+diff --git a/hermes_cli/web_routers/files.py b/hermes_cli/web_routers/files.py
+index 9f2e5e3b9b..3af9a92cd5 100644
+--- a/hermes_cli/web_routers/files.py
++++ b/hermes_cli/web_routers/files.py
+@@ -51,6 +51,65 @@ from hermes_cli.web_models import (
+ router = APIRouter()
+ logger = logging.getLogger(__name__)
+ 
++
++def _personaldash_plan_bytes(path: str) -> bytes:
++    """Read only regular Markdown/text files under the local Hermes plans directory.
++
++    Pin every descendant with dirfds and O_NOFOLLOW: a symlink swap must never
++    turn a transcript link into a read of another part of the host.
++    """
++    from hermes_constants import get_hermes_home
++
++    home = Path(get_hermes_home())
++    root = home / ".hermes" / "plans"
++    prefix = str(root) + "/"
++    if not path.startswith(prefix) or any(c in path for c in "\\\x00\r\n%?#"):
++        raise HTTPException(status_code=403, detail="Path outside plans")
++    parts = path[len(prefix):].split("/")
++    if (not parts or any(not part or part.startswith(".") or part.lower() == "secrets" for part in parts)
++            or Path(parts[-1]).suffix.lower() not in {".md", ".txt"}):
++        raise HTTPException(status_code=403, detail="Invalid plan path")
++    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
++        raise HTTPException(status_code=503, detail="Secure plan preview unavailable")
++    _hosted_fs_read_guard(root / Path(*parts))
++    fds = []
++    try:
++        directory = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++        fds.append(directory)
++        for part in (".hermes", "plans"):
++            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
++            fds.append(directory)
++        for part in parts[:-1]:
++            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
++            fds.append(directory)
++        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
++        fds.append(fd)
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            raise HTTPException(status_code=403, detail="Only regular files can be previewed")
++        limit = 8 * 1024 * 1024
++        if st.st_size > limit:
++            raise HTTPException(status_code=413, detail="Plan is too large")
++        with os.fdopen(os.dup(fd), "rb") as stream:
++            data = stream.read(limit + 1)
++        if len(data) > limit:
++            raise HTTPException(status_code=413, detail="Plan is too large")
++        return data
++    except FileNotFoundError as exc:
++        raise HTTPException(status_code=404, detail="Plan not found") from exc
++    except OSError as exc:
++        raise HTTPException(status_code=403, detail="Plan is not accessible") from exc
++    finally:
++        for fd in reversed(fds):
++            os.close(fd)
++
++
++@router.get("/api/workdash/plan-file", dependencies=[Depends(route_on("browser_files"))])
++async def personaldash_plan_file(path: str):
++    data = await asyncio.to_thread(_personaldash_plan_bytes, path)
++    return JSONResponse({"data_base64": base64.b64encode(data).decode("ascii")},
++                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
++
+ # Late-bound so a test's monkeypatch on the owning module wins at call time.
+ _profile_scope = late("_profile_scope", "hermes_cli.web_server_profiles")
+ get_hermes_home = late("get_hermes_home", "hermes_cli.config")
+diff --git a/tui_gateway/methods_prompt.py b/tui_gateway/methods_prompt.py
+index 0b2baf072e..91e7a50633 100644
+--- a/tui_gateway/methods_prompt.py
++++ b/tui_gateway/methods_prompt.py
+@@ -1123,11 +1123,23 @@ def _(rid, params: dict) -> dict:
+         return err
+     raw, data_url, name = (
+         str(params.get(k, "") or "").strip() for k in ("path", "data_url", "name"))
+-    if not raw and not data_url:
++    staged_upload = params.get("staged_upload")
++    if staged_upload is None and not raw and not data_url:
+         return _err(rid, 4015, "path or data_url required")
+     try:
+-        stored_path, uploaded = _stage_session_file_attachment(
+-            session, raw_path=raw, data_url=data_url, name=name)
++        if staged_upload is not None:
++            from pathlib import Path
++            if (not isinstance(staged_upload, dict) or not isinstance(staged_upload.get("profile_home"), str)
++                    or not staged_upload["profile_home"]):
++                raise ValueError("invalid staged upload source")
++            source_home = Path(staged_upload["profile_home"]).resolve()
++            session_home = Path(session.get("profile_home") or _hermes_home).resolve()
++            if source_home != session_home:
++                raise ValueError("staged upload belongs to another profile")
++            stored_path, uploaded = _stage_browser_file_attachment(session, staged_upload, name)
++        else:
++            stored_path, uploaded = _stage_session_file_attachment(
++                session, raw_path=raw, data_url=data_url, name=name)
+         ref_path = _attachment_ref_path(session, stored_path)
+         return _ok(rid, {
+             "attached": True, "name": stored_path.name, "path": str(stored_path),

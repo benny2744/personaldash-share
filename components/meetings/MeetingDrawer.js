@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
 import matter from 'gray-matter';
-import { ArrowUpRight, ChevronDown, Users, X } from 'lucide-react';
+import { ArrowUpRight, CalendarDays, ChevronDown, Users, X } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Input } from '@/components/ui/input';
@@ -55,6 +55,11 @@ export default function MeetingDrawer({
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [unresolvedAttendees, setUnresolvedAttendees] = useState([]);
   const [metadataOpen, setMetadataOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [calendarCandidates, setCalendarCandidates] = useState(null);
+  const [calendarLoading, setCalendarLoading] = useState(false);
+  const [calendarError, setCalendarError] = useState(null);
+  const [calendarLinkPending, setCalendarLinkPending] = useState(false);
   const drawerRef = useRef(null);
   const hasKnownMeetingType = MEETING_TYPES.includes(metadataForm.meetingType);
 
@@ -91,6 +96,9 @@ export default function MeetingDrawer({
     setSaveSuccess(false);
     setUnresolvedAttendees([]);
     setMetadataOpen(false);
+    setCalendarOpen(false);
+    setCalendarCandidates(null);
+    setCalendarError(null);
   }, [meeting]);
 
   useEffect(() => {
@@ -115,6 +123,67 @@ export default function MeetingDrawer({
   const handleMetadataChange = (field, value) => {
     setMetadataForm((prev) => ({ ...prev, [field]: value }));
     setSaveSuccess(false);
+  };
+
+  const meetingDay = meeting.meetingDate
+    ? toDateInputValue(meeting.meetingDate)
+    : '';
+  const linkedStartMs = meeting.calendarEventStartAt
+    ? new Date(meeting.calendarEventStartAt).getTime()
+    : null;
+  const linkedOnCalendar = meeting.calendarEventUid
+    ? (calendarCandidates || []).some(
+        (candidate) =>
+          candidate.uid === meeting.calendarEventUid &&
+          new Date(candidate.startAt).getTime() === linkedStartMs,
+      )
+    : null;
+
+  const toggleCalendarCandidates = async () => {
+    if (calendarOpen) {
+      setCalendarOpen(false);
+      return;
+    }
+    setCalendarOpen(true);
+    if (!meeting?.id) return;
+    setCalendarLoading(true);
+    setCalendarError(null);
+    try {
+      const response = await fetch(
+        `/api/meetings/${meeting.id}/calendar-candidates`,
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to load calendar events');
+      }
+      setCalendarCandidates(data.candidates || []);
+    } catch (err) {
+      setCalendarError(err.message || 'Failed to load calendar events');
+    } finally {
+      setCalendarLoading(false);
+    }
+  };
+
+  const patchCalendarEvent = async (calendarEvent) => {
+    if (!meeting?.id) return;
+    setCalendarLinkPending(true);
+    setCalendarError(null);
+    try {
+      const response = await fetch(`/api/meetings/${meeting.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ calendarEvent }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to update calendar link');
+      }
+      onMeetingUpdate?.(data);
+    } catch (err) {
+      setCalendarError(err.message || 'Failed to update calendar link');
+    } finally {
+      setCalendarLinkPending(false);
+    }
   };
 
   const handleSaveMetadata = async () => {
@@ -383,6 +452,143 @@ export default function MeetingDrawer({
                     </p>
                   )}
                 </>
+              )}
+            </div>
+          )}
+
+          {!readOnly && (
+            <div className="mb-5 rounded-xl border border-[color:color-mix(in_srgb,var(--outline)_10%,transparent)] bg-[var(--surface-container-low)] p-4">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+                  <CalendarDays
+                    size={14}
+                    className="text-[var(--text-secondary)]"
+                  />
+                  Calendar event
+                </h3>
+                {!meeting.calendarEventUid && meetingDay && (
+                  <Button
+                    size="sm"
+                    onClick={toggleCalendarCandidates}
+                    disabled={calendarLinkPending}
+                  >
+                    {calendarOpen ? 'Hide suggestions' : 'Link event'}
+                  </Button>
+                )}
+              </div>
+
+              {meeting.calendarEventUid ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--outline)] bg-[var(--surface-container-lowest)] px-2.5 py-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-medium text-[var(--text-primary)]">
+                      {meeting.calendarEventSummary || meeting.calendarEventUid}
+                    </p>
+                    <p className="text-[0.68rem] text-[var(--text-secondary)]">
+                      {meeting.calendarEventStartAt &&
+                        new Date(meeting.calendarEventStartAt).toLocaleString(
+                          undefined,
+                          {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: 'numeric',
+                            minute: '2-digit',
+                          },
+                        )}
+                      {meeting.calendarEventSource === 'local' ? ' · Agent' : ''}
+                      {linkedOnCalendar === false
+                        ? ' · no longer on calendar'
+                        : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => patchCalendarEvent(null)}
+                    disabled={calendarLinkPending}
+                    className="shrink-0 rounded-full p-1 text-[var(--text-muted)] transition hover:text-[var(--error)] disabled:opacity-30"
+                    aria-label="Unlink calendar event"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              ) : !meetingDay ? (
+                <p className="text-xs text-[var(--text-muted)]">
+                  Set the meeting date first to find matching calendar events.
+                </p>
+              ) : calendarOpen ? (
+                <div className="space-y-1.5">
+                  {calendarLoading && (
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Looking for same-day events…
+                    </p>
+                  )}
+                  {calendarError && (
+                    <p className="text-xs text-[var(--error)]">{calendarError}</p>
+                  )}
+                  {!calendarLoading && !calendarError && (
+                    <>
+                      {(calendarCandidates || []).length === 0 ? (
+                        <p className="text-xs text-[var(--text-muted)]">
+                          No calendar events found on this date.
+                        </p>
+                      ) : (
+                        (calendarCandidates || []).map((candidate) => (
+                          <button
+                            key={candidate.id}
+                            type="button"
+                            onClick={() =>
+                              patchCalendarEvent({
+                                uid: candidate.uid,
+                                startAt: candidate.startAt,
+                                source:
+                                  candidate.source === 'local'
+                                    ? 'local'
+                                    : 'caldav',
+                                summary: candidate.summary,
+                              })
+                            }
+                            disabled={calendarLinkPending}
+                            className="w-full rounded-md border border-[var(--outline)] bg-[var(--surface-container-lowest)] px-2.5 py-2 text-left transition hover:border-[var(--primary)] disabled:opacity-50"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                                {candidate.summary}
+                              </span>
+                              {candidate.score > 0 && (
+                                <span className="shrink-0 rounded bg-[var(--surface-container-high)] px-1.5 text-[0.62rem] font-medium text-[var(--text-secondary)]">
+                                  {candidate.score}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[0.68rem] text-[var(--text-secondary)]">
+                              {new Date(candidate.startAt).toLocaleString(
+                                undefined,
+                                {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                },
+                              )}
+                              {candidate.calendarName
+                                ? ` · ${candidate.calendarName}`
+                                : ''}
+                            </p>
+                            {candidate.reasons?.length > 0 && (
+                              <p className="mt-0.5 truncate text-[0.68rem] text-[var(--text-muted)]">
+                                {candidate.reasons.join(' · ')}
+                              </p>
+                            )}
+                          </button>
+                        ))
+                      )}
+                    </>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--text-muted)]">
+                  No calendar event linked. Same-day events are ranked by
+                  attendee and title matches.
+                </p>
               )}
             </div>
           )}

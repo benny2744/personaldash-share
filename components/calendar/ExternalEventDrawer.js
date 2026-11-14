@@ -1,7 +1,8 @@
 'use client';
 
-import React from 'react';
-import { X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { FileText, X } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -40,6 +41,40 @@ function statusLabel(status) {
 }
 
 export default function ExternalEventDrawer({ event, onClose }) {
+  const [linkedMeetings, setLinkedMeetings] = useState(null);
+  const [linkedError, setLinkedError] = useState(null);
+
+  useEffect(() => {
+    if (!event?.uid) {
+      setLinkedMeetings(null);
+      return;
+    }
+    let cancelled = false;
+    setLinkedMeetings(null);
+    setLinkedError(null);
+    const params = new URLSearchParams({ calendarEventUid: event.uid });
+    if (event.startAt) {
+      params.set('calendarEventStartAt', event.startAt);
+    }
+    fetch(`/api/meetings?${params.toString()}`)
+      .then(async (response) => {
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || 'Failed to load linked meeting notes');
+        }
+        return data;
+      })
+      .then((meetings) => {
+        if (!cancelled) setLinkedMeetings(Array.isArray(meetings) ? meetings : []);
+      })
+      .catch((err) => {
+        if (!cancelled) setLinkedError(err.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [event?.uid, event?.startAt]);
+
   if (!event) return null;
 
   const attendees = Array.isArray(event.attendees) ? event.attendees : [];
@@ -157,6 +192,45 @@ export default function ExternalEventDrawer({ event, onClose }) {
               </div>
             ) : null}
           </dl>
+
+          <div>
+            <dt className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+              Meeting notes
+            </dt>
+            <dd className="mt-2">
+              {linkedError ? (
+                <p className="text-xs text-[var(--error)]">{linkedError}</p>
+              ) : linkedMeetings === null ? (
+                <p className="text-xs text-[var(--text-secondary)]">Loading…</p>
+              ) : linkedMeetings.length === 0 ? (
+                <p className="text-xs text-[var(--text-secondary)]">
+                  No meeting notes linked to this event. Link one from a
+                  meeting note&apos;s drawer.
+                </p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {linkedMeetings.map((meeting) => (
+                    <li key={meeting.id}>
+                      <Link
+                        href="/meetings"
+                        className="flex items-center gap-2 rounded-md bg-[var(--surface-container-low)] px-2 py-1.5 text-sm text-[var(--text-primary)] transition hover:bg-[var(--surface-container-high)]"
+                      >
+                        <FileText size={13} className="shrink-0 text-[var(--text-secondary)]" />
+                        <span className="min-w-0 flex-1 truncate">
+                          {meeting.title}
+                        </span>
+                        {meeting.meetingType ? (
+                          <Badge variant="outline" className="shrink-0 text-[10px]">
+                            {meeting.meetingType}
+                          </Badge>
+                        ) : null}
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </dd>
+          </div>
 
           <p className="mt-auto text-xs text-[var(--text-secondary)]">
             Read-only import from DingTalk CalDAV. Edit this event in DingTalk.

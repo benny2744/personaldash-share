@@ -26,6 +26,7 @@ import { useMobileNav } from './MobileNavContext';
 
 const NAV_ITEMS = [
   { href: '/chat', label: 'Chat', icon: MessagesSquare },
+  { href: '/chat-native', label: 'Native Chat', icon: Bot },
   {
     href: '/opencode-frame',
     label: 'OpenCode',
@@ -43,7 +44,7 @@ const NAV_ITEMS = [
   { href: '/hermes-frame', label: 'Hermes Admin', icon: Bot },
 ];
 
-export default function Sidebar() {
+export default function Sidebar({ labMode = false }) {
   const pathname = usePathname();
   const {
     open: mobileOpen,
@@ -68,7 +69,9 @@ export default function Sidebar() {
   }, [mobileOpen]);
 
   const isActive = (href) =>
-    href === '/' ? pathname === '/' : pathname.startsWith(href);
+    href === '/'
+      ? pathname === '/'
+      : pathname === href || pathname.startsWith(`${href}/`);
 
   return (
     <>
@@ -107,7 +110,7 @@ export default function Sidebar() {
             </div>
             <div className={cn('flex-1', collapsed && 'md:hidden')}>
               <h2 className="text-sm font-bold text-[var(--text-primary)]">
-                WorkDash
+                {labMode ? 'WorkDash LAB' : 'WorkDash'}
               </h2>
               <p className="text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)]">
                 Workspace
@@ -132,71 +135,83 @@ export default function Sidebar() {
         >
           {NAV_ITEMS.filter(
             (item) =>
-              !item.requiresOpencode ||
-              getOpencodeHosts(
-                process.env.NEXT_PUBLIC_OPENCODE_HOSTS,
-                process.env.NEXT_PUBLIC_OPENCODE_URL,
-              ).length > 0,
-          ).map((item) => (
-            <li key={item.href}>
-              {item.external ? (
-                <a
-                  href={item.href}
-                  title={collapsed ? item.label : undefined}
-                  className={cn(
-                    'flex items-center gap-3 rounded-lg px-4 py-3 text-[var(--text-secondary)] transition-all duration-200',
-                    'hover:bg-[var(--surface-container-high)] hover:text-[var(--text-primary)] hover:translate-x-1',
-                    'min-h-[44px] touch-manipulation',
-                    collapsed &&
-                      'md:justify-center md:px-0 md:hover:translate-x-0',
-                    isActive(item.href) &&
-                      'bg-[var(--surface-container-high)] text-[var(--accent)]',
-                  )}
-                >
-                  <item.icon size={18} className="shrink-0" />
-                  <span className={cn('flex-1', collapsed && 'md:hidden')}>
-                    {item.label}
-                  </span>
-                </a>
-              ) : (
-                <Link
-                  href={item.href}
-                  title={collapsed ? item.label : undefined}
-                  onClick={
-                    item.href === '/hermes-frame' ||
-                    item.href === '/opencode-frame'
-                      ? () => {
-                          try {
-                            sessionStorage.setItem(
-                              item.href === '/hermes-frame'
-                                ? 'personaldash.hermes.returnTo'
-                                : 'personaldash.opencode.returnTo',
-                              `${pathname}${window.location.search}`,
-                            );
-                          } catch {
-                            // Navigation still works when session storage is unavailable.
+              (!item.labOnly || labMode) &&
+              (!labMode ||
+                ![
+                  '/terminal',
+                  '/opencode-frame',
+                  '/llm-status',
+                  '/monitoring',
+                ].includes(item.href)),
+          )
+            .filter(
+              (item) =>
+                !item.requiresOpencode ||
+                getOpencodeHosts(
+                  process.env.NEXT_PUBLIC_OPENCODE_HOSTS,
+                  process.env.NEXT_PUBLIC_OPENCODE_URL,
+                ).length > 0,
+            )
+            .map((item) => (
+              <li key={item.href}>
+                {item.external ? (
+                  <a
+                    href={item.href}
+                    title={collapsed ? item.label : undefined}
+                    className={cn(
+                      'flex items-center gap-3 rounded-lg px-4 py-3 text-[var(--text-secondary)] transition-all duration-200',
+                      'hover:bg-[var(--surface-container-high)] hover:text-[var(--text-primary)] hover:translate-x-1',
+                      'min-h-[44px] touch-manipulation',
+                      collapsed &&
+                        'md:justify-center md:px-0 md:hover:translate-x-0',
+                      isActive(item.href) &&
+                        'bg-[var(--surface-container-high)] text-[var(--accent)]',
+                    )}
+                  >
+                    <item.icon size={18} className="shrink-0" />
+                    <span className={cn('flex-1', collapsed && 'md:hidden')}>
+                      {item.label}
+                    </span>
+                  </a>
+                ) : (
+                  <Link
+                    href={item.href}
+                    title={collapsed ? item.label : undefined}
+                    onClick={
+                      item.href === '/hermes-frame' ||
+                      item.href === '/opencode-frame'
+                        ? () => {
+                            try {
+                              sessionStorage.setItem(
+                                item.href === '/hermes-frame'
+                                  ? 'workdash.hermes.returnTo'
+                                  : 'workdash.opencode.returnTo',
+                                `${pathname}${window.location.search}`,
+                              );
+                            } catch {
+                              // Navigation still works when session storage is unavailable.
+                            }
                           }
-                        }
-                      : undefined
-                  }
-                  className={cn(
-                    'flex items-center gap-3 rounded-lg px-4 py-3 text-[var(--text-secondary)] transition-all duration-200',
-                    'hover:bg-[var(--surface-container-high)] hover:text-[var(--text-primary)] hover:translate-x-1',
-                    'min-h-[44px] touch-manipulation',
-                    collapsed &&
-                      'md:justify-center md:px-0 md:hover:translate-x-0',
-                    isActive(item.href) &&
-                      'bg-[var(--surface-container-high)] text-[var(--accent)]',
-                  )}
-                >
-                  <item.icon size={18} className="shrink-0" />
-                  <span className={cn('flex-1', collapsed && 'md:hidden')}>
-                    {item.label}
-                  </span>
-                </Link>
-              )}
-            </li>
-          ))}
+                        : undefined
+                    }
+                    className={cn(
+                      'flex items-center gap-3 rounded-lg px-4 py-3 text-[var(--text-secondary)] transition-all duration-200',
+                      'hover:bg-[var(--surface-container-high)] hover:text-[var(--text-primary)] hover:translate-x-1',
+                      'min-h-[44px] touch-manipulation',
+                      collapsed &&
+                        'md:justify-center md:px-0 md:hover:translate-x-0',
+                      isActive(item.href) &&
+                        'bg-[var(--surface-container-high)] text-[var(--accent)]',
+                    )}
+                  >
+                    <item.icon size={18} className="shrink-0" />
+                    <span className={cn('flex-1', collapsed && 'md:hidden')}>
+                      {item.label}
+                    </span>
+                  </Link>
+                )}
+              </li>
+            ))}
         </ul>
 
         <div className="hidden pt-4 md:flex md:justify-center">

@@ -4,9 +4,12 @@ import React, { useEffect, useState } from 'react';
 import { FolderOpen, FolderTree, Search } from 'lucide-react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import ExchangeBrowser from '@/components/files/ExchangeBrowser';
+import FilePreviewDrawer from '@/components/files/FilePreviewDrawer';
 import VaultBrowser from '@/components/files/VaultBrowser';
 import VaultSearchBrowser from '@/components/files/VaultSearchBrowser';
 import NotePreviewDrawer from '@/components/files/NotePreviewDrawer';
+import HermesPlanPreviewDrawer from '@/components/files/HermesPlanPreviewDrawer';
+import { createNativeFileAdapters, nativeFilesConfig } from '@/lib/hermes/nativeFileLinks';
 
 const TAB_VALUES = new Set(['exchange', 'browse', 'search']);
 // 'vault' is the legacy ?tab= value, which pointed at search.
@@ -17,10 +20,19 @@ const TAB_ALIASES = { vault: 'search' };
  * outputs), the vault explorer table, and semantic vault search with note
  * previews. `?preview=<vault path>` deep-links straight into a note preview
  * drawer (chat messages link here from lib/hermes/markdownLinks.js).
+ * `?exchange=<relative path>` opens the same kind of drawer for an exchange
+ * file, including markdown the agent saved under exchange/outputs.
  */
-export default function FilesClient() {
+function safeExchangePath(value) {
+  if (!value || value.startsWith('/') || value.includes('\\')) return false;
+  return value.split('/').every((part) => part && part !== '..' && !part.startsWith('.'));
+}
+
+export default function FilesClient({ labMode = false }) {
   const [tab, setTab] = useState('exchange');
   const [previewPath, setPreviewPath] = useState(null);
+  const [exchangePath, setExchangePath] = useState(null);
+  const [hermesPath, setHermesPath] = useState(null);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -31,13 +43,37 @@ export default function FilesClient() {
       setPreviewPath(preview);
       if (!TAB_VALUES.has(requested)) setTab('browse');
     }
-  }, []);
+    const exchange = params.get('exchange');
+    if (safeExchangePath(exchange)) {
+      setExchangePath(exchange);
+      if (!TAB_VALUES.has(requested)) setTab('exchange');
+    }
+    const hermes = params.get('hermes');
+    const adapter = createNativeFileAdapters(nativeFilesConfig(labMode));
+    if (adapter.resolveFileLink(hermes, '/hermes')?.kind === 'hermes-plan') {
+      setHermesPath(hermes);
+    }
+  }, [labMode]);
 
   const closePreview = () => {
     setPreviewPath(null);
     // Drop ?preview from the URL so refresh doesn't reopen the drawer.
     const url = new URL(window.location.href);
     url.searchParams.delete('preview');
+    window.history.replaceState(null, '', url);
+  };
+
+  const closeExchange = () => {
+    setExchangePath(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('exchange');
+    window.history.replaceState(null, '', url);
+  };
+
+  const closeHermes = () => {
+    setHermesPath(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('hermes');
     window.history.replaceState(null, '', url);
   };
 
@@ -91,6 +127,13 @@ export default function FilesClient() {
       {previewPath && (
         <NotePreviewDrawer filepath={previewPath} onClose={closePreview} />
       )}
+      {exchangePath && (
+        <FilePreviewDrawer
+          file={{ path: exchangePath, name: exchangePath.split('/').pop() }}
+          onClose={closeExchange}
+        />
+      )}
+      {hermesPath && <HermesPlanPreviewDrawer path={hermesPath} onClose={closeHermes} />}
     </div>
   );
 }

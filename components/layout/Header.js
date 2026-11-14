@@ -29,7 +29,7 @@ function getPageTitle(pathname) {
   return 'WorkDash';
 }
 
-export default function Header() {
+export default function Header({ labMode = false }) {
   const pathname = usePathname();
   const title = getPageTitle(pathname);
   const { setOpen, collapsed, setCollapsed } = useMobileNav();
@@ -64,10 +64,10 @@ export default function Header() {
         </Button>
 
         <span className="hidden text-lg font-bold tracking-tight text-[var(--text-primary)] md:inline-flex">
-          WorkDash
+          {labMode ? 'WorkDash LAB · Synthetic data' : 'WorkDash'}
         </span>
         <span className="text-base font-semibold text-[var(--primary)] md:text-sm">
-          {title}
+          {labMode ? `LAB · ${title}` : title}
         </span>
       </div>
       <div className="text-xs font-medium uppercase tracking-widest text-[var(--text-muted)]">

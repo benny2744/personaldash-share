@@ -5,6 +5,7 @@ const nextConfig = {
   output: 'standalone',
   serverExternalPackages: ['chokidar', 'gray-matter', '@prisma/client', 'pdfjs-dist'],
   async rewrites() {
+    if (process.env.PERSONALDASH_LAB_MODE === 'true') return [];
     return [
       {
         source: '/grafana/:path*',
@@ -43,7 +44,7 @@ const nextConfig = {
 // In dev we skip it; in production we build with --webpack.
 const isProd = process.env.NODE_ENV === 'production';
 
-export default isProd
+export default isProd && process.env.PERSONALDASH_LAB_MODE !== 'true'
   ? withSerwist({
       swSrc: 'sw/service-worker.js',
       swDest: 'public/sw.js',

@@ -1,0 +1,82 @@
+From 0be322aaf8b4410b237f554d4ac8cd938ef2df9b Mon Sep 17 00:00:00 2001
+From: WorkDash Contributors <workdash@example.com>
+Date: Fri, 13 Nov 2026 22:01:13 +0800
+Subject: [PATCH 3/3] fix(desktop): link a mapped path written as inline code
+
+A path that is the whole of an inline code span opens the dashboard preview. Fenced code stays plain.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ .../components/assistant-ui/markdown-text.tsx | 23 ++++++++++++++++---
+ .../file-adapters.markdown.test.tsx           | 16 ++++++++++---
+ 2 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/apps/desktop/src/components/assistant-ui/markdown-text.tsx b/apps/desktop/src/components/assistant-ui/markdown-text.tsx
+index 27fca8b904..699d9eb3ac 100644
+--- a/apps/desktop/src/components/assistant-ui/markdown-text.tsx
++++ b/apps/desktop/src/components/assistant-ui/markdown-text.tsx
+@@ -738,9 +738,26 @@ function MarkdownTextSurface({
+         // mirroring the CSS isolate that already keeps it out of the
+         // plaintext scan. Fenced code never reaches this override; it goes
+         // through the code plugin's CodeCard path.
+-        inlineCode: ({ className, ...props }: ComponentProps<'code'>) => (
+-          <code className={className} dir="ltr" {...props} />
+-        ),
++        inlineCode: ({ children, className, ...props }: ComponentProps<'code'>) => {
++          const code = (
++            <code className={className} dir="ltr" {...props}>
++              {children}
++            </code>
++          )
++          if (previewOnly) return code
++          const text = typeof children === 'string'
++            ? children
++            : Array.isArray(children) && children.length === 1 && typeof children[0] === 'string'
++              ? children[0]
++              : null
++          const href = text ? nativeFiles.resolve(text) : null
++          if (!href) return code
++          return (
++            <a className="ref wrap-anywhere" href={href} rel="noopener noreferrer" target="_blank">
++              {code}
++            </a>
++          )
++        },
+         // `---` as quiet spacing, not a heavy full-width rule.
+         hr: (_props: ComponentProps<'hr'>) => <div aria-hidden className="my-3" />,
+         // Lists and blockquotes have chrome that sits *beside* the text
+diff --git a/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx b/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
+index 443cabe57f..9a4177696e 100644
+--- a/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
++++ b/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
+@@ -22,14 +22,24 @@ const adapters = {
+ const view = { ...PRIMARY_SESSION_VIEW, $storedId: atom<string | null>('stored'), $runtimeId: atom<string | null>('runtime') }
+ afterEach(cleanup)
+ describe('native adapter through real markdown renderer', () => {
+-  it('links plain text and markdown links but never code or foreign web links', async () => {
++  it('links plain text, markdown links, and a lone inline path, but never fenced code or foreign web links', async () => {
+     const text = `File ${path}\n\n[report](${path}) and [external](https://example.com)\n\n\`${path}\`\n\n\`\`\`text\n${path}\n\`\`\``
+     const { container } = render(<SessionViewProvider value={view}><NativeFileAdapterContext.Provider value={{ adapters, ownerForSession: (s, r) => s === 'stored' && r === 'runtime' ? '/native-hermes' : null }}><MarkdownTextContent text={text} isRunning={false} /></NativeFileAdapterContext.Provider></SessionViewProvider>)
+-    await waitFor(() => expect(container.querySelectorAll('a[href="/files?preview=note.md"]')).toHaveLength(2))
+-    expect(container.querySelector('code a')).toBeNull()
++    await waitFor(() => expect(container.querySelectorAll('a[href="/files?preview=note.md"]')).toHaveLength(3))
++    expect(container.querySelector('a > code')?.textContent).toBe(path)
++    expect(container.querySelector('pre a')).toBeNull()
+     expect(container.querySelector('a[href="https://example.com/"]')).not.toBeNull()
+   })
+ 
++  it('links a lone mapped path inside inline code and leaves other code alone', async () => {
++    const text = `Saved **\`${path}\`** and \`see ${path} now\`\n\n\`\`\`text\n${path}\n\`\`\``
++    const { container } = render(<SessionViewProvider value={view}><NativeFileAdapterContext.Provider value={{ adapters, ownerForSession: () => '/native-hermes' }}><MarkdownTextContent text={text} isRunning={false} /></NativeFileAdapterContext.Provider></SessionViewProvider>)
++    await waitFor(() => expect(container.querySelectorAll('a[href="/files?preview=note.md"]')).toHaveLength(1))
++    expect(container.querySelector('a > code')?.textContent).toBe(path)
++    expect(container.textContent).toContain(`see ${path} now`)
++    expect(container.querySelector('pre a')).toBeNull()
++  })
++
+   it('maps MEDIA and bare vault paths, and leaves a working-directory path as text', async () => {
+     const dash = '/home/user/hermes-integration-lab/state/dashboard'
+     const vaultPath = `${dash}/vault/ideas/x.md`
+-- 
+2.53.0
+

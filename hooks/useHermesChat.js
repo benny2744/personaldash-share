@@ -273,7 +273,7 @@ export function useHermesChat() {
       for (const candidate of candidates) {
         try {
           result = await runtime.sessions.create({
-            source: 'personaldash',
+            source: 'workdash',
             model: candidate.id,
             provider: candidate.provider,
           });
@@ -283,7 +283,7 @@ export function useHermesChat() {
         }
       }
       if (!result) {
-        result = await runtime.sessions.create({ source: 'personaldash' });
+        result = await runtime.sessions.create({ source: 'workdash' });
       }
       if (gen !== sessionGenRef.current) return null;
       resetTurnRanSinceBind();

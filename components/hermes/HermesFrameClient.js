@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, ExternalLink } from 'lucide-react';
 
-const RETURN_TO_KEY = 'personaldash.hermes.returnTo';
+const RETURN_TO_KEY = 'workdash.hermes.returnTo';
 
 function safeInternalPath(value) {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) {

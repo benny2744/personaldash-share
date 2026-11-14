@@ -78,7 +78,7 @@ function psql(sql) {
 
 async function loadJob(jobId) {
   const rows = psql(
-    `SELECT id, audio_name, status, step, coalesce(output_path,''), coalesce(opencode_session_id,''), coalesce(opencode_share_url,''), coalesce(error,''), coalesce(pass1_json,''), created_at FROM meeting_jobs WHERE id='${sqlQuote(jobId)}';`,
+    `SELECT id, audio_name, status, step, coalesce(output_path,''), coalesce(opencode_session_id,''), coalesce(opencode_share_url,''), coalesce(error,''), coalesce(pass1_json,''), coalesce(participants_text,''), created_at FROM meeting_jobs WHERE id='${sqlQuote(jobId)}';`,
   );
   if (!rows.length) throw new Error(`Meeting job not found: ${jobId}`);
   const [
@@ -91,6 +91,7 @@ async function loadJob(jobId) {
     shareUrl,
     error,
     pass1Json,
+    participantsText,
     createdAt,
   ] = rows[0];
   return {
@@ -103,6 +104,7 @@ async function loadJob(jobId) {
     shareUrl,
     error,
     pass1Json: pass1Json || null,
+    participantsText: participantsText || null,
     createdAt: new Date(createdAt.replace(' ', 'T') + 'Z'),
   };
 }
@@ -171,6 +173,7 @@ async function main() {
       pass1,
       vaultContext,
       sessionID: job.opencodeSessionId,
+      participantsText: job.participantsText,
       dryRun: true,
       previewDir: '/tmp/opencode',
     });
@@ -193,6 +196,7 @@ async function main() {
     pass1,
     vaultContext,
     sessionID: job.opencodeSessionId,
+    participantsText: job.participantsText,
   });
   console.log(
     `[recover] note written: ${path.join(config.vaultPath, outputPath)}`,

@@ -11,8 +11,21 @@ export async function GET(request) {
   const attendee = searchParams.get('attendee');
   const dateFrom = searchParams.get('dateFrom');
   const dateTo = searchParams.get('dateTo');
+  // Reverse lookup for the calendar side: which meeting notes are linked to
+  // this event (uid + optional exact occurrence start).
+  const calendarEventUid = searchParams.get('calendarEventUid');
+  const calendarEventStartAt = searchParams.get('calendarEventStartAt');
 
   const where = { note: { deletedAt: null } };
+
+  if (calendarEventUid) {
+    where.calendarEventUid = calendarEventUid;
+    if (calendarEventStartAt) {
+      const parsed = parseDate(calendarEventStartAt, 'calendarEventStartAt');
+      if (parsed.error) return errorResponse(parsed.error, 400);
+      where.calendarEventStartAt = parsed.value;
+    }
+  }
 
   if (type) {
     where.meetingType = type;

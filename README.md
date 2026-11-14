@@ -4,6 +4,10 @@ A self-hosted workspace dashboard over a folder of Markdown notes:
 
 - **Chat** — talk to a [Hermes](https://github.com/hermes) agent gateway (sessions,
   work traces, voice input/output).
+- **Native Chat** — an optional chat page (`/chat-native`) that mounts the Hermes
+  desktop chat shell in the browser (host file links, tier rows, per-tab session
+  auth). Requires a specifically patched Hermes install — see
+  [Hermes compatibility](#hermes) below.
 - **DingTalk chat** — read and send DingTalk messages in the same chat UI
   (via the [`dws` CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-tool)).
 - **Calendar** — month/week views merging vault-dated tasks/meetings with a
@@ -94,6 +98,35 @@ a path prefix, set `HERMES_BASE_PATH` (default `/hermes`) and proxy that path
 to the gateway. The chat page talks to the gateway over WebSocket
 (JSON-RPC) plus a REST bootstrap.
 
+#### Native Chat compatibility floor
+
+Native Chat does not work against an arbitrary Hermes install. The tested
+minimum is:
+
+1. **Dashboard backend: Hermes `v0.23.1` PLUS patch `0005`** from
+   [`docs/hermes-native/patches/`](docs/hermes-native/patches/) applied to the
+   Hermes checkout, with `HERMES_DASHBOARD_NATIVE_BROWSER=1` in the
+   dashboard's environment. **Stock, unpatched v0.23.1 is NOT sufficient** —
+   without the opt-in browser API surface (one-use socket tickets, browser
+   files, preferences, saved connections), the shell fails at boot. Patch
+   `0005` applies cleanly to the `v0.23.1` release tag; restart the dashboard
+   service after applying.
+2. **Shell bundle: built from Hermes upstream commit
+   `415fa335b4d98ecf00e29e88625bb478dc63fb67` with ALL SEVEN patches** in
+   [`docs/hermes-native/patches/`](docs/hermes-native/patches/) applied
+   (`git am` in filename order), using Node ≥ 26 and pnpm `12.15.0`. The
+   seven patches do **not** apply to the `v0.23.1` release tag, so the shell
+   cannot be built from the release. Publish the bundle with
+   `scripts/publish-native-assets.sh` into the Hermes instance's
+   `hermes_cli/web_dist/native-chat-assets/`.
+3. **Newer Hermes versions** require re-reviewing the series for conflicts,
+   re-running the test gates, and republishing the shell assets after every
+   Hermes upgrade (an upgrade rebuilds `web_dist` and wipes the published
+   assets).
+
+Full procedure — apply, build, publish, test gates: see
+[`docs/hermes-native/README.md`](docs/hermes-native/README.md).
+
 ### Meetings audio pipeline (optional)
 
 Audio uploads need S3-compatible storage (`MEETING_S3_*`), a transcription
@@ -114,9 +147,6 @@ whose first label already starts with `code-` cannot produce a frame URL. The
 OpenCode gateway must permit the WorkDash origin in its `frame-ancestors` policy
 and support its iframe session cookie. If framing is blocked, use the direct
 OpenCode hostname in a separate tab.
-
-The meeting pipeline's `OPENCODE_SERVER_*` variables configure server-side
-formatter agents and are independent of the browser iframe URL.
 
 The meeting pipeline's `OPENCODE_SERVER_*` variables configure server-side
 formatter agents and are independent of the browser iframe URL.

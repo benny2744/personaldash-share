@@ -13,7 +13,7 @@ const SIZE_CLASSES = {
   l: 'md:max-w-[67vw]',
 };
 
-const STORAGE_KEY = 'personaldash.preview.size';
+const STORAGE_KEY = 'workdash.preview.size';
 
 export function readStoredPreviewSize() {
   if (typeof window === 'undefined') return 'm';

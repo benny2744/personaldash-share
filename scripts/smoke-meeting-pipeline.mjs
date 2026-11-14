@@ -134,7 +134,7 @@ async function checkParserAgentInstalled() {
 }
 
 async function checkMigrationsInContainer() {
-  const name = 'prisma migrations (personaldash container)';
+  const name = 'prisma migrations (workdash container)';
   try {
     const { stdout, stderr } = await execFileAsync(
       'docker',
@@ -142,7 +142,7 @@ async function checkMigrationsInContainer() {
         'compose',
         'exec',
         '-T',
-        'personaldash',
+        'workdash',
         './node_modules/.bin/prisma',
         'migrate',
         'status',
@@ -162,7 +162,7 @@ async function checkMigrationsInContainer() {
 }
 
 async function checkOpencodeFromContainer() {
-  const name = 'opencode reachable from personaldash container';
+  const name = 'opencode reachable from workdash container';
   try {
     const script = `
       fetch(process.env.OPENCODE_SERVER_URL || 'http://host.docker.internal:4096')
@@ -171,7 +171,7 @@ async function checkOpencodeFromContainer() {
     `;
     const { stdout, stderr } = await execFileAsync(
       'docker',
-      ['compose', 'exec', '-T', 'personaldash', 'node', '-e', script],
+      ['compose', 'exec', '-T', 'workdash', 'node', '-e', script],
       { cwd: process.cwd(), timeout: 30000 },
     );
     const status = stdout.trim();
@@ -344,7 +344,7 @@ async function checkTranscode() {
   const testKey = 'smoke-transcode-test/source.wav';
   const destKey = 'smoke-transcode-test/output.mp3';
 
-  // This script runs inside the personaldash container (has S3 creds + ffmpeg).
+  // This script runs inside the workdash container (has S3 creds + ffmpeg).
   // It generates a 2s sine wave WAV, uploads it, transcodes to MP3 using the
   // same pattern as transcodeAudioToMp3, then verifies the MP3 object.
   const inlineScript = `
@@ -426,7 +426,7 @@ const client = new S3Client({
   try {
     const { stdout, stderr } = await execFileAsync(
       'docker',
-      ['compose', 'exec', '-T', 'personaldash', 'node', '-e', inlineScript],
+      ['compose', 'exec', '-T', 'workdash', 'node', '-e', inlineScript],
       { cwd: process.cwd(), timeout: 60000 },
     );
     const output = (stdout + stderr).trim();

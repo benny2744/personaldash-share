@@ -10,6 +10,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import ParticipantPicker from '@/components/meetings/ParticipantPicker';
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -494,18 +495,15 @@ export default function MeetingUploader({ onJobCreated }) {
           >
             Participants / groups (optional)
           </label>
-          <input
+          <ParticipantPicker
             id="meeting-participants"
-            type="text"
             value={participantsText}
-            onChange={(event) => setParticipantsText(event.target.value)}
-            placeholder="e.g. Alex, leadership team, IT team"
+            onChange={setParticipantsText}
             disabled={uploading}
-            className="w-full rounded-md border border-[var(--outline)] bg-[var(--surface-container-lowest)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--primary)]"
           />
           <p className="text-[0.68rem] text-[var(--text-muted)]">
-            Names and team names are used as hints to resolve attendees/people
-            more accurately; they do not override the transcript analysis.
+            Selected people and teams become guaranteed attendees; unmatched
+            entries act as non-binding hints for the transcript analysis.
           </p>
         </div>
 

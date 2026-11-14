@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { ArrowLeft, ExternalLink, RotateCw } from 'lucide-react';
 import { getOpencodeHosts } from '@/lib/opencodeFrameUrl';
 
-const RETURN_TO_KEY = 'personaldash.opencode.returnTo';
+const RETURN_TO_KEY = 'workdash.opencode.returnTo';
 const HOSTS = getOpencodeHosts(
   process.env.NEXT_PUBLIC_OPENCODE_HOSTS,
   process.env.NEXT_PUBLIC_OPENCODE_URL,

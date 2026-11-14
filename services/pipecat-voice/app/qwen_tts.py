@@ -98,7 +98,7 @@ class QwenRealtimeTtsSession:
         headers = [
             ("Authorization", f"Bearer {self.api_key}"),
             ("OpenAI-Beta", "realtime=v1"),
-            ("User-Agent", "personaldash-pipecat-voice/1.0"),
+            ("User-Agent", "workdash-pipecat-voice/1.0"),
         ]
         self._ws = await websockets.connect(
             url,

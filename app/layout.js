@@ -10,6 +10,8 @@ import AppShell from '@/components/layout/AppShell';
 import { MobileNavProvider } from '@/components/layout/MobileNavContext';
 import OfflineBanner from '@/components/layout/OfflineBanner';
 import PushPermissionPrompt from '@/components/layout/PushPermissionPrompt';
+import { LAB_MODE } from '@/lib/labMode';
+import { connection } from 'next/server';
 
 export const metadata = {
   title: process.env.APP_NAME || 'WorkDash',
@@ -31,7 +33,8 @@ export const viewport = {
   ],
 };
 
-export default function RootLayout({ children }) {
+export default async function RootLayout({ children }) {
+  if (LAB_MODE) await connection();
   return (
     <html lang="en">
       <head>
@@ -40,9 +43,9 @@ export default function RootLayout({ children }) {
       <body className="bg-[var(--background)] text-[var(--foreground)] min-h-screen">
         <MobileNavProvider>
           <AppShell>
-            <Sidebar />
+            <Sidebar labMode={LAB_MODE} />
             <div className="app-main">
-              <Header />
+              <Header labMode={LAB_MODE} />
               <div className="app-content animate-fade-in">
                 {children}
               </div>
@@ -50,7 +53,7 @@ export default function RootLayout({ children }) {
           </AppShell>
         </MobileNavProvider>
         <OfflineBanner />
-        <PushPermissionPrompt />
+        {!LAB_MODE && <PushPermissionPrompt />}
       </body>
     </html>
   );

@@ -1,0 +1,132 @@
+From 5602c5739e76dea5861e394022681666bea60649 Mon Sep 17 00:00:00 2001
+From: WorkDash Contributors <workdash@example.com>
+Date: Fri, 13 Nov 2026 21:45:08 +0800
+Subject: [PATCH 2/3] fix(desktop): keep unmapped native file paths as text
+
+A MEDIA path the dashboard cannot serve was a desktop preview card the browser cannot open. Vault paths still become dashboard links.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ .../components/assistant-ui/markdown-text.tsx | 17 ++++---
+ .../file-adapters.markdown.test.tsx           | 45 ++++++++++++++++++-
+ 2 files changed, 56 insertions(+), 6 deletions(-)
+
+diff --git a/apps/desktop/src/components/assistant-ui/markdown-text.tsx b/apps/desktop/src/components/assistant-ui/markdown-text.tsx
+index 6624e30bbb..27fca8b904 100644
+--- a/apps/desktop/src/components/assistant-ui/markdown-text.tsx
++++ b/apps/desktop/src/components/assistant-ui/markdown-text.tsx
+@@ -15,6 +15,7 @@ import {
+   isValidElement,
+   memo,
+   type ReactNode,
++  useContext,
+   useEffect,
+   useMemo,
+   useState
+@@ -22,7 +23,7 @@ import {
+ import { defaultRemarkPlugins } from 'streamdown'
+ 
+ import { useSessionView } from '@/app/chat/session-view'
+-import { useNativeFileAdapter } from '@/native-chat/file-adapters'
++import { NativeFileAdapterContext, useNativeFileAdapter } from '@/native-chat/file-adapters'
+ import { ExpandableBlock } from '@/components/chat/expandable-block'
+ import { PreviewAttachment } from '@/components/chat/preview-attachment'
+ import { chunkByLines, SyntaxHighlighter } from '@/components/chat/shiki-highlighter'
+@@ -305,14 +306,22 @@ function PreviewOnlyMarkdownLink({ children, className, href }: ComponentProps<'
+ }
+ 
+ function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a'>) {
++  const nativeScope = useContext(NativeFileAdapterContext)
+   const adapter = useNativeFileAdapter()
++  const mediaPath = mediaPathFromMarkdownHref(href)
++  const previewTarget = previewTargetFromMarkdownHref(href)
+   // Markdown preprocessing protects file destinations as internal fragment URLs.
+-  const hostHref = adapter.resolve(previewTargetFromMarkdownHref(href) ?? mediaPathFromMarkdownHref(href) ?? href)
++  const hostHref = adapter.resolve(previewTarget ?? mediaPath ?? href)
+   if (hostHref) {
+     return <a className={cn('ref wrap-anywhere', className)} href={hostHref} rel="noopener noreferrer" target="_blank">{children}</a>
+   }
+ 
+-  const mediaPath = mediaPathFromMarkdownHref(href)
++  // The hosted shell has no desktop filesystem. An unmapped path stays text
++  // instead of a preview card that cannot open.
++  const nativeFileTarget = mediaPath ?? previewTarget ?? (href && !href.startsWith('#') && isFileMediaPath(href) ? href : null)
++  if (nativeScope && nativeFileTarget) {
++    return <span className={cn('font-mono wrap-anywhere', className)}>{children}</span>
++  }
+ 
+   if (mediaPath) {
+     // A delivered markdown document is renderable content, not an opaque
+@@ -337,8 +346,6 @@ function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a
+     return <ToolMediaSlot path={mediaPath}>{builtIn}</ToolMediaSlot>
+   }
+ 
+-  const previewTarget = previewTargetFromMarkdownHref(href)
+-
+   if (previewTarget) {
+     return <PreviewAttachment target={previewTarget} />
+   }
+diff --git a/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx b/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
+index 2e5b1657b7..443cabe57f 100644
+--- a/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
++++ b/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
+@@ -3,7 +3,7 @@ import { atom } from 'nanostores'
+ import { cleanup, render, waitFor } from '@testing-library/react'
+ import { afterEach, describe, expect, it } from 'vitest'
+ import { PRIMARY_SESSION_VIEW, SessionViewProvider } from '@/app/chat/session-view'
+-import { MarkdownTextContent } from '@/components/assistant-ui/markdown-text'
++import { MarkdownTextContent, MessageTextContent } from '@/components/assistant-ui/markdown-text'
+ import { NativeFileAdapterContext } from './file-adapters'
+ 
+ const path = '/lab/vault/note.md'
+@@ -29,4 +29,47 @@ describe('native adapter through real markdown renderer', () => {
+     expect(container.querySelector('code a')).toBeNull()
+     expect(container.querySelector('a[href="https://example.com/"]')).not.toBeNull()
+   })
++
++  it('maps MEDIA and bare vault paths, and leaves a working-directory path as text', async () => {
++    const dash = '/home/user/hermes-integration-lab/state/dashboard'
++    const vaultPath = `${dash}/vault/ideas/x.md`
++    const loosePath = `${dash}/story.md`
++    const preview = '/files?preview=ideas%2Fx.md'
++    const seen: string[] = []
++    const map = (href: string, owner: string) => {
++      const root = `${dash}/vault/`
++      if (owner !== '/native-hermes' || !href.startsWith(root) || !/\.md$/i.test(href)) return null
++      return { href: `/files?preview=${encodeURIComponent(href.slice(root.length))}`, kind: 'vault-preview' }
++    }
++    const labAdapters = {
++      resolveFileLink: (href: string, owner: string) => {
++        seen.push(href)
++        return map(href, owner)
++      },
++      tokenizeFilePaths: (text: string, owner: string) => {
++        const parts: Array<{ type: 'text'; value: string } | { type: 'link'; value: string; path: string; href: string }> = []
++        const re = /(?<![\w:/%.~-])(?:file:\/\/)?\/[^\s<>"'`\\]+/g
++        let cursor = 0
++        for (const match of text.matchAll(re)) {
++          const start = match.index ?? 0
++          if (start < cursor) continue
++          const raw = match[0]
++          const mapped = map(raw, owner)
++          if (start > cursor) parts.push({ type: 'text', value: text.slice(cursor, start) })
++          parts.push(mapped ? { type: 'link', value: raw, path: raw, href: mapped.href } : { type: 'text', value: raw })
++          cursor = start + raw.length
++        }
++        if (cursor < text.length) parts.push({ type: 'text', value: text.slice(cursor) })
++        return parts.length ? parts : [{ type: 'text', value: text }]
++      }
++    }
++    const text = `Saved MEDIA:${vaultPath}\n\nAlso at ${vaultPath}\n\nMEDIA:${loosePath}`
++    const { container } = render(<SessionViewProvider value={view}><NativeFileAdapterContext.Provider value={{ adapters: labAdapters, ownerForSession: () => '/native-hermes' }}><MessageTextContent text={text} /></NativeFileAdapterContext.Provider></SessionViewProvider>)
++    await waitFor(() => expect(container.querySelectorAll(`a[href="${preview}"]`)).toHaveLength(2))
++    expect(seen).toContain(vaultPath)
++    expect(seen).toContain(loosePath)
++    expect(container.querySelector('a[href*="story.md"]')).toBeNull()
++    expect(container.querySelector('span.font-mono')?.textContent).toContain('story.md')
++    expect(container.querySelector('button')).toBeNull()
++  })
+ })
+-- 
+2.53.0
+

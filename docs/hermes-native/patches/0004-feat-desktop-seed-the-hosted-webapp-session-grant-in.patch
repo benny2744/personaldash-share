@@ -1,0 +1,99 @@
+From dc067ac380297ebb4385bf8def2ed284db7377f7 Mon Sep 17 00:00:00 2001
+From: WorkDash Contributors <workdash@example.com>
+Date: Sat, 14 Nov 2026 17:05:49 +0800
+Subject: [PATCH] feat(desktop): seed the hosted webapp session grant in the
+ native chat shell
+
+mountHermesChat accepts sessionToken. When provided, the shell runs in
+webapp private-session mode (X-Hermes-Session-Token header + one-use WS
+tickets) with the per-tab grant in sessionStorage, instead of forcing
+the gated-cookie sign-in path that a hosted mount cannot complete.
+---
+ apps/desktop/src/native-chat/index.test.ts | 22 ++++++++++++++++++++++
+ apps/desktop/src/native-chat/index.tsx     | 19 ++++++++++++++++---
+ 2 files changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/apps/desktop/src/native-chat/index.test.ts b/apps/desktop/src/native-chat/index.test.ts
+index 8b9b3c58..b7f35f59 100644
+--- a/apps/desktop/src/native-chat/index.test.ts
++++ b/apps/desktop/src/native-chat/index.test.ts
+@@ -41,4 +41,26 @@ describe('native chat host contract', () => {
+     await expect(mountHermesChat(container, { gatewayBasePath: '//evil.test' })).rejects.toThrow('same-origin')
+     await expect(mountHermesChat(container, { styleUrls: ['https://evil.test/x.css'] })).rejects.toThrow('same-origin')
+   })
++  it('seeds the webapp session grant and private surface for a session token', async () => {
++    const win = window as unknown as Record<string, unknown>
++    const { mountHermesChat } = await import('./index')
++    const container = document.createElement('div')
++    const dispose = await mountHermesChat(container, { gatewayBasePath: '/hermes', sessionToken: 'tok-1' })
++    expect(win.__HERMES_AUTH_REQUIRED__).toBe(false)
++    expect(win.__HERMES_UI_SURFACE__).toBe('webapp')
++    const key = `hermes.webapp.session.v1:${JSON.stringify([window.location.origin, '/hermes'])}`
++    expect(sessionStorage.getItem(key)).toBe('tok-1')
++    dispose()
++    sessionStorage.clear()
++    delete win.__HERMES_UI_SURFACE__
++  })
++  it('keeps the gated sign-in path when no session token is provided', async () => {
++    const win = window as unknown as Record<string, unknown>
++    const { mountHermesChat } = await import('./index')
++    const container = document.createElement('div')
++    const dispose = await mountHermesChat(container, { gatewayBasePath: '/hermes' })
++    expect(win.__HERMES_AUTH_REQUIRED__).toBe(true)
++    expect(win.__HERMES_UI_SURFACE__).toBeUndefined()
++    dispose()
++  })
+ })
+diff --git a/apps/desktop/src/native-chat/index.tsx b/apps/desktop/src/native-chat/index.tsx
+index 2d730d3b..c60d0f05 100644
+--- a/apps/desktop/src/native-chat/index.tsx
++++ b/apps/desktop/src/native-chat/index.tsx
+@@ -1,4 +1,5 @@
+ import type { NativeFileAdapters } from './file-adapters'
++import { webappSessionKey } from '@/lib/browser-launch-session'
+ import { setNativeModelTiers, type NativeModelTiers } from './model-tiers'
+ 
+ export interface NativeChatOptions {
+@@ -8,6 +9,8 @@ export interface NativeChatOptions {
+   initialSession?: string | null
+   adapters?: NativeFileAdapters
+   modelTiers?: NativeModelTiers
++  /** Session-token credential (Hermes webapp "private session" grant). When set, the shell authenticates with X-Hermes-Session-Token + one-use WS tickets instead of the gated-cookie sign-in path. */
++  sessionToken?: string
+ }
+ 
+ let mounted = false
+@@ -28,10 +31,19 @@ export async function mountHermesChat(container: HTMLElement, options: NativeCha
+   })
+   mounted = true
+   setNativeModelTiers(options.modelTiers ?? null)
+-  const globals = window as Window & { __HERMES_AUTH_REQUIRED__?: boolean; __HERMES_BASE_PATH__?: string }
+-  const previous = { auth: globals.__HERMES_AUTH_REQUIRED__, base: globals.__HERMES_BASE_PATH__ }
++  const globals = window as Window & { __HERMES_AUTH_REQUIRED__?: boolean; __HERMES_BASE_PATH__?: string; __HERMES_UI_SURFACE__?: string }
++  const previous = { auth: globals.__HERMES_AUTH_REQUIRED__, base: globals.__HERMES_BASE_PATH__, uiSurface: globals.__HERMES_UI_SURFACE__ }
+   const links: HTMLLinkElement[] = []
+-  globals.__HERMES_AUTH_REQUIRED__ = true
++  if (options.sessionToken) {
++    // Hosted webapp credential: same token model the Hermes webapp uses
++    // (X-Hermes-Session-Token header + one-use WS tickets). Per-tab grant,
++    // never travels in a URL.
++    globals.__HERMES_AUTH_REQUIRED__ = false
++    globals.__HERMES_UI_SURFACE__ = 'webapp'
++    try { sessionStorage.setItem(webappSessionKey(basePath), options.sessionToken) } catch { /* storage unavailable: transport surfaces sign-in required */ }
++  } else {
++    globals.__HERMES_AUTH_REQUIRED__ = true
++  }
+   globals.__HERMES_BASE_PATH__ = basePath
+   try {
+     for (const href of urls) {
+@@ -67,6 +79,7 @@ export async function mountHermesChat(container: HTMLElement, options: NativeCha
+     else {
+       globals.__HERMES_AUTH_REQUIRED__ = previous.auth
+       globals.__HERMES_BASE_PATH__ = previous.base
++      globals.__HERMES_UI_SURFACE__ = previous.uiSurface
+     }
+     throw error
+   }
+-- 
+2.43.0
+

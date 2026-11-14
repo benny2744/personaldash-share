@@ -10,6 +10,8 @@
  * production build actually boots and serves before shipping it.
  */
 
+import { LAB_MODE, startLab } from './lib/labMode.js';
+
 const dlog = (m) =>
   process._rawDebug(`[boot] ${m} @${Date.now() - globalThis.__bootT0}ms`);
 
@@ -17,6 +19,15 @@ export async function register() {
   globalThis.__bootT0 = Date.now();
   dlog('enter');
   if (process.env.NEXT_RUNTIME === 'nodejs') {
+    if (LAB_MODE) {
+      const { validateLabEnvironment } = await import('./lib/labSafety.js');
+      await startLab({
+        validate: validateLabEnvironment,
+        loadIndexer: () => import('./lib/indexer.js'),
+      });
+      dlog('LAB: indexer only; all integrations and workers disabled');
+      return;
+    }
     dlog('importing startup.js');
     const { recoverMeetingJobs } =
       await import('./lib/meetingPipeline/startup.js');

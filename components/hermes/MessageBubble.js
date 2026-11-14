@@ -47,8 +47,15 @@ function attachmentIcon(file) {
 
 const markdownComponents = {
   a({ href, children, title }) {
+    // Every chat link opens a new tab — external sites, dashboard pages, file
+    // previews, downloads, Scratchpad — so the transcript stays in place.
     return (
-      <a href={vaultViewerHref(href)} title={title}>
+      <a
+        href={vaultViewerHref(href)}
+        title={title}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
         {children}
       </a>
     );

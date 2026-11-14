@@ -1,0 +1,281 @@
+From a601068f722b09f90d68cbac433a27ac98a74a60 Mon Sep 17 00:00:00 2001
+From: WorkDash Contributors <workdash@example.com>
+Date: Sat, 14 Nov 2026 17:48:11 +0800
+Subject: [PATCH] feat(dashboard): opt into hosted native browser APIs
+
+HERMES_DASHBOARD_NATIVE_BROWSER=1 lets the existing dashboard surface serve the browser Desktop contracts used by WorkDash: one-use socket tickets, browser files, UI preferences, desktop plugins, and saved gateway connections. Host terminal, launch handoffs, and Web Access stay off, and the default dashboard policy is unchanged.
+
+The loopback WebSocket gate consumes those tickets when the surface policy enables them, so the standing session token stays out of socket URLs. Focused backend tests: 104 passed.
+---
+ hermes_cli/web_server_chat.py                 | 12 ++++--
+ hermes_cli/web_server_surface.py              | 26 +++++++++++-
+ tests/hermes_cli/test_gateway_connections.py  | 11 +++++
+ tests/hermes_cli/test_ui_preferences.py       |  9 ++++
+ tests/hermes_cli/test_web_server_surface.py   | 41 +++++++++++++++++--
+ .../hermes_cli/test_webapp_desktop_plugins.py | 13 ++++++
+ .../hermes_cli/test_webapp_gateway_ticket.py  | 21 ++++++++++
+ 7 files changed, 124 insertions(+), 9 deletions(-)
+
+diff --git a/hermes_cli/web_server_chat.py b/hermes_cli/web_server_chat.py
+index 9e0ebe74..f525a593 100644
+--- a/hermes_cli/web_server_chat.py
++++ b/hermes_cli/web_server_chat.py
+@@ -239,11 +239,14 @@ def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
+     from hermes_cli.dashboard_auth.native_http import HEADER, authenticate_native_ws, redeem_audio_ws
+     from hermes_cli.web_server import _SESSION_TOKEN, app
+     from hermes_cli.browser_credential import generation_of
++    from hermes_cli.web_server_surface import policy
+     from hermes_cli.web_session_sockets import OWN_TICKET_SOCKETS, track
+     auth_required = bool(getattr(app.state, "auth_required", False))
+     # The Webapp's own rules (socket tickets on the loopback gate, the server's credential only where
+-    # its spawned clients dial) apply on its listener; the standalone dashboard and serve keep main's.
++    # its spawned clients dial) apply on its listener. A dashboard that explicitly hosts the native
++    # browser opts into the same one-use ticket contract through its surface policy.
+     webapp = getattr(app.state, "ui_surface", None) == "webapp"
++    browser_tickets = policy(app.state).gateway_ticket
+     if socket in OWN_TICKET_SOCKETS:
+         # No standing credential (the session token, a native grant, a login's access token) opens it.
+         reject = functools.partial(_audit_ws_rejection, ws) if auth_required else _ignore_rejection
+@@ -349,9 +352,10 @@ def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
+ 
+         return "no_credential", "none"
+ 
+-    # Loopback: on the Webapp a one-use ticket ``/api/webapp/socket-ticket`` minted for the
+-    # session-token owner (its sockets on this same origin), else the legacy ``?token=``.
+-    consumed = _consume_ws_ticket(ws, _ignore_rejection, socket) if webapp else None
++    # Loopback: on a surface that hosts browser sockets, a one-use ticket
++    # ``/api/webapp/socket-ticket`` minted for the session-token owner; otherwise the legacy
++    # ``?token=``. The standing token never needs to move into a hosted browser's socket URL.
++    consumed = _consume_ws_ticket(ws, _ignore_rejection, socket) if browser_tickets else None
+     if consumed is not None:
+         return consumed
+     token = ws.query_params.get("token", "")
+diff --git a/hermes_cli/web_server_surface.py b/hermes_cli/web_server_surface.py
+index d98e6937..ca870852 100644
+--- a/hermes_cli/web_server_surface.py
++++ b/hermes_cli/web_server_surface.py
+@@ -11,12 +11,20 @@ a function over state, not a table field.
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++import os
++from dataclasses import dataclass, replace
+ from typing import Any, Callable
+ 
+ from fastapi import HTTPException, Request
+ 
+ 
++# WorkDash hosts the browser Desktop shell on the existing dashboard
++# listener. Keep upstream's surface unchanged unless that deployment explicitly
++# opts in; this is not a general invitation to expose the Webapp's host shell or
++# private launch flow on the dashboard.
++NATIVE_BROWSER_ENV = "HERMES_DASHBOARD_NATIVE_BROWSER"
++
++
+ @dataclass(frozen=True)
+ class SurfacePolicy:
+     #: Mounts a browser UI; ``serve`` is JSON-RPC/WS only.
+@@ -86,7 +94,21 @@ def surface(state: Any) -> str:
+ 
+ 
+ def policy(state: Any) -> SurfacePolicy:
+-    return POLICIES[surface(state)]
++    name = surface(state)
++    selected = POLICIES[name]
++    if name == "dashboard" and os.environ.get(NATIVE_BROWSER_ENV) == "1":
++        # The hosted Desktop needs the same browser API contracts as the
++        # Webapp, but not its launch handoffs or host-terminal capability.
++        # Every enabled route remains behind the dashboard's existing auth.
++        return replace(
++            selected,
++            gateway_ticket=True,
++            browser_files=True,
++            desktop_plugins=True,
++            ui_preferences=True,
++            gateway_connections=True,
++        )
++    return selected
+ 
+ 
+ def route_on(field: str) -> Callable[[Request], None]:
+diff --git a/tests/hermes_cli/test_gateway_connections.py b/tests/hermes_cli/test_gateway_connections.py
+index e37ff82c..f3be60a0 100644
+--- a/tests/hermes_cli/test_gateway_connections.py
++++ b/tests/hermes_cli/test_gateway_connections.py
+@@ -199,6 +199,17 @@ def test_the_route_speaks_the_ipc_shapes_behind_the_gate_and_never_returns_a_sec
+     assert removed["ok"] and removed["registry"]["primary"] == "local"
+ 
+ 
++def test_native_browser_dashboard_serves_connections_behind_the_session_gate(monkeypatch, webapp_state):
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
++
++    monkeypatch.setattr(web_server.app.state, "ui_surface", "dashboard")
++    monkeypatch.setenv(NATIVE_BROWSER_ENV, "1")
++    assert _client(token=False).get("/api/gateway-connections").status_code == 401
++    listed = _client(token=True).get("/api/gateway-connections")
++    assert listed.status_code == 200
++    assert listed.json()["secureTokenStorage"] is True
++
++
+ @pytest.mark.parametrize("surface", [None, "serve", "dashboard", "gateway"])
+ def test_the_route_exists_only_on_the_webapp(monkeypatch, webapp_state, surface):
+     if surface is None:
+diff --git a/tests/hermes_cli/test_ui_preferences.py b/tests/hermes_cli/test_ui_preferences.py
+index 9bfc575c..4f6b95f0 100644
+--- a/tests/hermes_cli/test_ui_preferences.py
++++ b/tests/hermes_cli/test_ui_preferences.py
+@@ -154,6 +154,15 @@ def test_the_webapp_reads_and_writes_the_machine_store_behind_the_session_gate(w
+     assert tab.patch("/api/ui-preferences", json={"values": {"hermes.other": "x"}}).status_code == 400
+ 
+ 
++def test_native_browser_dashboard_reads_preferences_behind_the_session_gate(monkeypatch, webapp_state):
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
++
++    monkeypatch.setattr(web_server.app.state, "ui_surface", "dashboard")
++    monkeypatch.setenv(NATIVE_BROWSER_ENV, "1")
++    assert _client(token=False).get("/api/ui-preferences").status_code == 401
++    assert _client(token=True).get("/api/ui-preferences").status_code == 200
++
++
+ @pytest.mark.parametrize("surface", [None, "serve", "dashboard"])
+ def test_the_route_exists_only_on_the_webapp(monkeypatch, webapp_state, surface):
+     if surface is None:
+diff --git a/tests/hermes_cli/test_web_server_surface.py b/tests/hermes_cli/test_web_server_surface.py
+index 0c2a481f..1e01b1a6 100644
+--- a/tests/hermes_cli/test_web_server_surface.py
++++ b/tests/hermes_cli/test_web_server_surface.py
+@@ -32,6 +32,9 @@ def nothing_acts(monkeypatch):
+     runs answers 500 instead of acting."""
+     import hermes_cli.web_server_gateway as gateway
+     from hermes_cli import webapp, webapp_access
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
++
++    monkeypatch.delenv(NATIVE_BROWSER_ENV, raising=False)
+ 
+     def refuse(*_args, **_kwargs):
+         raise AssertionError("a Web Access handler ran")
+@@ -65,6 +68,32 @@ def _web_access_statuses(client: TestClient) -> list[int]:
+             for method, path, body in WEB_ACCESS]
+ 
+ 
++def test_native_browser_opt_in_is_scoped_to_the_dashboard(monkeypatch):
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV, policy
++
++    dashboard = SimpleNamespace(ui_surface="dashboard")
++    monkeypatch.delenv(NATIVE_BROWSER_ENV, raising=False)
++    assert not policy(dashboard).gateway_ticket
++
++    monkeypatch.setenv(NATIVE_BROWSER_ENV, "1")
++    enabled = policy(dashboard)
++    for capability in ("gateway_ticket", "browser_files", "desktop_plugins", "ui_preferences",
++                       "gateway_connections"):
++        assert getattr(enabled, capability) is True
++    for capability in ("host_terminal", "launch_link", "web_access", "own_origin_cookie_writes"):
++        assert getattr(enabled, capability) is False
++    assert not policy(SimpleNamespace(ui_surface="serve")).gateway_ticket
++
++
++def test_native_browser_dashboard_serves_browser_files_but_not_web_access(monkeypatch):
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
++
++    monkeypatch.setenv(NATIVE_BROWSER_ENV, "1")
++    client = _owner_client()
++    assert _browser_file_statuses(client) == (200, 422)
++    assert _web_access_statuses(client) == [404] * len(WEB_ACCESS)
++
++
+ @pytest.mark.parametrize("serves_spa", [True, False], ids=["hermes-dashboard", "hermes-serve"])
+ def test_the_standalone_dashboard_and_serve_have_neither_web_access_nor_browser_file_routes(
+         monkeypatch, serves_spa):
+@@ -100,14 +129,20 @@ def test_the_webapp_serves_web_access_and_the_browser_file_routes(monkeypatch):
+     assert (upload, ticket) == (200, 422)
+ 
+ 
+-@pytest.mark.parametrize(("surface", "capped"), [(None, False), ("webapp", True)])
+-def test_chat_upload_bodies_are_capped_before_parsing_only_on_the_webapp(surface, capped):
++@pytest.mark.parametrize(("surface", "capped", "native_browser"),
++                         [(None, False, False), ("webapp", True, False), ("dashboard", True, True)])
++def test_chat_upload_bodies_are_capped_before_parsing_only_with_browser_files(
++        surface, capped, native_browser, monkeypatch):
+     """An image paste larger than the cap reaches ``/api/chat/image-upload``'s own handler on every
+-    surface but the Webapp, as on main; the Webapp refuses it with 413 before reading the body."""
++    surface without browser files, as on main; browser surfaces refuse it with 413 before reading."""
+     import asyncio
+ 
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
+     from hermes_cli.web_upload_limit import CHAT_IMAGE_BODY_MAX_BYTES, ChatFileUploadLimitMiddleware
+ 
++    if native_browser:
++        monkeypatch.setenv(NATIVE_BROWSER_ENV, "1")
++
+     reached, sent = [], []
+ 
+     async def handler(scope, receive, send):
+diff --git a/tests/hermes_cli/test_webapp_desktop_plugins.py b/tests/hermes_cli/test_webapp_desktop_plugins.py
+index f49a7a98..f80accec 100644
+--- a/tests/hermes_cli/test_webapp_desktop_plugins.py
++++ b/tests/hermes_cli/test_webapp_desktop_plugins.py
+@@ -192,6 +192,19 @@ def test_a_swap_between_the_checks_and_the_open_fails_closed(webapp, hermes_root
+     assert "sk-test" not in response.text
+ 
+ 
++def test_native_browser_dashboard_serves_desktop_plugins(monkeypatch, hermes_root):
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
++
++    monkeypatch.setenv(NATIVE_BROWSER_ENV, "1")
++    client = _client(monkeypatch, "dashboard")
++    try:
++        root = client.get("/api/desktop-plugins/root")
++        assert root.status_code == 200
++        assert root.json()["root"] == str((hermes_root / "desktop-plugins").resolve())
++    finally:
++        client.close()
++
++
+ @pytest.mark.parametrize("surface", ["gateway", "dashboard", "serve"])
+ def test_only_the_webapp_serves_desktop_plugins(monkeypatch, hermes_root, surface):
+     _install(hermes_root, "notes", "export default {}")
+diff --git a/tests/hermes_cli/test_webapp_gateway_ticket.py b/tests/hermes_cli/test_webapp_gateway_ticket.py
+index eaaaf087..8e30c040 100644
+--- a/tests/hermes_cli/test_webapp_gateway_ticket.py
++++ b/tests/hermes_cli/test_webapp_gateway_ticket.py
+@@ -20,7 +20,9 @@ _TOKEN = "a" * 43
+ @pytest.fixture
+ def webapp(monkeypatch, tmp_path):
+     from hermes_cli import web_server as server
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
+ 
++    monkeypatch.delenv(NATIVE_BROWSER_ENV, raising=False)
+     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+     monkeypatch.setattr(server.app.state, "ui_surface", "webapp", raising=False)
+     monkeypatch.setattr(server.app.state, "auth_required", False, raising=False)
+@@ -61,6 +63,25 @@ def test_loopback_ticket_names_the_session_token_owner_and_is_spent_once(webapp)
+     assert chat._ws_auth_ok(_socket(body["ticket"]), socket=GATEWAY_SOCKET) is False
+ 
+ 
++def test_dashboard_native_browser_mints_and_consumes_a_one_use_gateway_ticket(webapp, monkeypatch):
++    from hermes_cli import web_server_chat as chat
++    from hermes_cli.web_server_surface import NATIVE_BROWSER_ENV
++
++    server, client = webapp
++    monkeypatch.setattr(server.app.state, "ui_surface", "dashboard")
++    monkeypatch.setenv(NATIVE_BROWSER_ENV, "1")
++    assert client.post(_MINT).status_code == 401
++    minted = client.post(_MINT, headers={"X-Hermes-Session-Token": _TOKEN})
++    assert minted.status_code == 200, minted.text
++    assert minted.headers["cache-control"] == "no-store"
++    ticket = minted.json()["ticket"]
++    first = _socket(ticket)
++    assert chat._ws_auth_ok(first, socket=GATEWAY_SOCKET) is True
++    assert first._hermes_auth_identity == {"user_id": "legacy-token-owner", "provider": "session-token"}
++    assert first._hermes_ws_subprotocol == chat._GATEWAY_WS_PROTOCOL
++    assert chat._ws_auth_ok(_socket(ticket), socket=GATEWAY_SOCKET) is False
++
++
+ def test_a_missing_profile_is_refused_before_a_ticket_exists(webapp):
+     _server, client = webapp
+     refused = client.post(_MINT + "&profile=missing", headers={"X-Hermes-Session-Token": _TOKEN})
+-- 
+2.43.0
+

@@ -55,9 +55,11 @@ ENV PRISMA_CLIENT_ENGINE_TYPE="library"
 
 # ffmpeg retained for optional audio conversion helpers (chat voice is Qwen realtime PCM).
 RUN apk add --no-cache ffmpeg
-# dws (DingTalk Workspace CLI) is a static Go PIE binary declaring the glibc
-# interpreter; musl's loader serves it fine since it has no lib dependencies.
-RUN mkdir -p /lib64 && ln -sf /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2
+# dws (DingTalk Workspace CLI) declares the glibc interpreter. Since v1.0.65 it
+# is CGO/glibc-dynamic (libc/libm/libpthread/libdl/libresolv), so the runner
+# needs the musl-compat shims; the /lib64 loader symlink alone no longer suffices.
+RUN apk add --no-cache libc6-compat gcompat \
+ && mkdir -p /lib64 && ln -sf /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2
 
 # Add standard user/group
 RUN addgroup --system --gid 1001 nodejs

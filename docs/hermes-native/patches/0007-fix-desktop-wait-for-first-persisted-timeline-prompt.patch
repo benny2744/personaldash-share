@@ -1,0 +1,129 @@
+From b8c40194364748061f52475249d11b7989a816c8 Mon Sep 17 00:00:00 2001
+From: WorkDash Contributors <workdash@example.com>
+Date: Sat, 14 Nov 2026 18:09:16 +0800
+Subject: [PATCH] fix(desktop): wait for first persisted timeline prompt
+
+A newly created session renders its optimistic first prompt before the backend commits the state.db row. Gate only sessions created in this renderer on a database-backed user rowId, then re-arm the initial timeline load when that id arrives. Existing sessions and timeline paging remain unchanged.
+
+The regression test fails against the old non-empty-message guard and passes with the persisted-row guard. Desktop API, native shell, and timeline tests: 221 passed; WorkDash: 829 passed.
+---
+ .../thread/use-timeline-history.test.tsx      | 32 +++++++++++++++
+ .../thread/use-timeline-history.ts            | 41 ++++++++++---------
+ 2 files changed, 54 insertions(+), 19 deletions(-)
+
+diff --git a/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.test.tsx b/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.test.tsx
+index c88a4371..c2fd3caa 100644
+--- a/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.test.tsx
++++ b/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.test.tsx
+@@ -93,4 +93,36 @@ describe('timeline history index', () => {
+ 
+     expect(api).not.toHaveBeenCalled()
+   })
++
++  it('waits out the optimistic first turn until its prompt has a database row id', async () => {
++    const $messages = atom<Array<{ id: string; role: string; rowId?: number }>>([
++      { id: 'optimistic-first-prompt', role: 'user' }
++    ])
++
++    view.$messages = $messages
++    sessionCreatedThisRun.mockReturnValue(true)
++    api.mockResolvedValue(page([41]))
++    const { useTimelineHistory } = await import('./use-timeline-history')
++    const { result } = renderHook(() => useTimelineHistory())
++
++    // The optimistic prompt renders before the backend commits its state.db row.
++    // Reading /timeline in that window 404s even though the session is valid.
++    await act(async () => {
++      vi.advanceTimersByTime(500)
++      await Promise.resolve()
++    })
++    expect(api).not.toHaveBeenCalled()
++
++    await act(async () => {
++      $messages.set([{ id: 'optimistic-first-prompt', role: 'user', rowId: 41 }])
++      await Promise.resolve()
++    })
++    await act(async () => {
++      vi.advanceTimersByTime(200)
++      await Promise.resolve()
++    })
++
++    expect(api).toHaveBeenCalledTimes(1)
++    expect(result.current.entries?.map(entry => entry.rowId)).toEqual([41])
++  })
+ })
+diff --git a/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.ts b/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.ts
+index 6c373fdf..f985ba73 100644
+--- a/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.ts
++++ b/apps/desktop/src/components/assistant-ui/thread/use-timeline-history.ts
+@@ -34,16 +34,33 @@ export function useTimelineHistory() {
+   const [index, setIndex] = useState<{ key: string; value: TimelineIndex } | null>(null)
+   const [failed, setFailed] = useState<string | null>(null)
+ 
++  // The newest persisted prompt in the live tail — a scalar, so streaming
++  // deltas never re-run this. Each new turn moves it once.
++  const newestPromptRowId = useStoreSelector(view.$messages, messages => {
++    for (let i = messages.length - 1; i >= 0; i--) {
++      const message = messages[i]!
++
++      if (message.role === 'user' && message.rowId !== undefined) {
++        return message.rowId
++      }
++    }
++
++    return undefined
++  })
++
+   const loadMore = useCallback(
+     async (beyondRowId?: number) => {
+       if (!storedId) {
+         return
+       }
+ 
+-      // A freshly minted draft has no state.db row until the first prompt persists
+-      // it (#123622) — fetching its timeline before then only ever 404s, since an
+-      // empty local view already IS the correct (empty) render.
+-      if (sessionCreatedThisRun(storedId) && view.$messages.get().length === 0) {
++      // A freshly minted session has no state.db row until its first prompt
++      // persists (#123622). Its optimistic prompt renders before that commit,
++      // so non-empty is not proof the timeline route can resolve the session
++      // yet. Wait for the prompt's database row id; the local tail already is
++      // the correct render in that window, and this scalar change re-arms the
++      // initial load below as soon as the row lands.
++      if (sessionCreatedThisRun(storedId) && newestPromptRowId === undefined) {
+         return
+       }
+ 
+@@ -60,7 +77,7 @@ export function useTimelineHistory() {
+       }
+       // Owner is represented by key; do not restart on object identity alone.
+     },
+-    [key, storedId, runtimeId, view]
++    [key, storedId, runtimeId, view, newestPromptRowId]
+   )
+ 
+   useEffect(() => {
+@@ -77,20 +94,6 @@ export function useTimelineHistory() {
+ 
+   const value = index?.key === key ? index.value : cachedTimelineIndex(key)
+ 
+-  // The newest persisted prompt in the live tail — a scalar, so streaming
+-  // deltas never re-run this. Each new turn moves it once.
+-  const newestPromptRowId = useStoreSelector(view.$messages, messages => {
+-    for (let i = messages.length - 1; i >= 0; i--) {
+-      const message = messages[i]!
+-
+-      if (message.role === 'user' && message.rowId !== undefined) {
+-        return message.rowId
+-      }
+-    }
+-
+-    return undefined
+-  })
+-
+   // A complete index is a snapshot of the turns that existed when it was
+   // read. When the live tail grows past its last mark (entries are
+   // chronological), page it forward once per new prompt — no timer; an
+-- 
+2.43.0
+

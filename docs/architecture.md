@@ -217,6 +217,52 @@ API write guardrails additionally reject PUT/PATCH to `sources/**` (immutable), 
   Review) and are returned as `unresolvedAttendees` in the PATCH response —
   they are never written into the note.
 
+### Participant chips (uploader)
+
+The upload form's participant field is an email-style combobox over
+`GET /api/meetings/participant-options` (`lib/meetingPipeline/participantIndex.js`),
+which merges three sources into one fuzzy-filtered option list: people notes
+(+ frontmatter aliases), DingTalk display names attached to people notes when
+the association is provable (otherwise "external" hints), and teams from
+`system/Teams.md` with pre-resolved rosters.
+
+Chips serialize through the existing `participantsText` field as
+`[[Canonical Person]]`, `@Team Name`, and raw-text hints. Parsing/resolution
+lives in `lib/meetingPipeline/participantMatch.js` (pure, shared client and
+server). The attendee contract in `buildMeetingContext`:
+
+- canonical `[[...]]` chips, unambiguous exact matches, and expanded team
+  rosters are **guaranteed attendees** merged ahead of the analysis list;
+- hints never become attendees on their own;
+- the server never fuzzy-guesses: an alias shared by two people notes is
+  refused everywhere, so no silent wrong pick;
+- a pipe inside a wikilink (`[[Target|Display]]`) is never treated as a chip
+  delimiter.
+
+## Meeting ↔ Calendar Linking
+
+A meeting note can be linked to exactly ONE calendar occurrence (CalDAV or a
+local agent event). The link is **DB-only** — `calendar_event_uid`,
+`calendar_event_start_at`, `calendar_event_source`, and
+`calendar_event_summary` columns on `meetings`
+(migration `0006_meeting_calendar_link`) — and is deliberately never written
+to note frontmatter. `calendar_event_start_at` pins the exact occurrence of a
+recurring series (instances share a uid); the denormalized summary keeps the
+drawer label stable when the event later leaves the calendar.
+
+Candidate scoring (`lib/meetings/calendarMatch.js`) is deterministic and
+**advisory-only — nothing auto-links**: a same-day hard filter, attendee
+overlap resolved through the participant directory, and topic↔summary title
+similarity. Routes:
+
+- `GET /api/meetings/[id]/calendar-candidates` — ranked candidates (400
+  without a meeting date)
+- `GET /api/meetings?calendarEventUid=&calendarEventStartAt=` — reverse
+  lookup (which meeting is linked to this event)
+
+The MeetingDrawer exposes the link/unlink UI; linked events also show in the
+calendar event drawer's linked-notes list.
+
 ## Meeting Audio Pipeline
 
 Upload audio from `/meetings` to produce a canonical Obsidian meeting note. Unlike vault-indexed meetings, the pipeline **creates new Markdown files** rather than syncing existing frontmatter bidirectionally.
@@ -337,6 +383,7 @@ Failed or cancelled jobs can be retried with `PATCH /api/meetings/jobs/[id]` and
 | `MEETING_LLM_PROVIDER`                            | `zai`                                                | LLM provider for cleanup/summary passes (`zai`, `qwen`, `openai`, `anthropic`, `mimo`)                                   |
 | `MEETING_LLM_MODEL`                               | `glm-5` (or `mimo-v2.5-pro` when provider is `mimo`) | Model for LLM passes                                                                                                     |
 | `MEETING_LLM_TIMEOUT_SEC`                         | `900`                                                | Per-request LLM fetch timeout (uses `AbortSignal.timeout`)                                                               |
+| `MEETING_LLM_REASONING_EFFORT`                    | —                                                    | Reasoning-effort hint for reasoning models (`minimal|low|medium|high`; empty omits the field)                            |
 | `MIMO_API_KEY`                                    | —                                                    | Xiaomi MiMo API key (Token Plan or standard endpoint)                                                                    |
 | `MIMO_BASE_URL`                                   | `https://token-plan-cn.xiaomimimo.com/v1`            | MiMo OpenAI-compatible base URL                                                                                          |
 | `MIMO_MODEL`                                      | `mimo-v2.5-pro`                                      | Default MiMo model when `MEETING_LLM_PROVIDER=mimo` and `MEETING_LLM_MODEL` is unset                                     |
@@ -354,7 +401,7 @@ Failed or cancelled jobs can be retried with `PATCH /api/meetings/jobs/[id]` and
 
 Meeting LLM prompts load SOP/template context from `{VAULT_PATH}/system/` and list People/Projects/Areas (plus `aliases:` from their frontmatter) from `{VAULT_PATH}/`.
 
-Per-type opencode agent definitions live in `lib/meetingPipeline/opencode/agents/` and are copied to `~/.config/opencode/agent/` on the host. Ops setup (bridge forwarder, UFW rule, rollout) is documented in `deploy-opencode-meeting-pipeline.md`.
+Per-type opencode agent definitions live in `lib/meetingPipeline/opencode/agents/` and are copied to `~/.config/opencode/agent/` on the host.
 
 **MiMo provider notes:** MiMo uses the `api-key` HTTP header (not `Authorization: Bearer`) and sends `max_completion_tokens` instead of `max_tokens`. MiMo is a reasoning model; clean-pass adaptive retry already handles reasoning-only responses.
 
@@ -374,6 +421,8 @@ When ASR output exceeds single-call limits, passes split work automatically:
 **Adaptive clean retries:** if a clean chunk fails with reasoning-only output, an LLM header timeout, or a transient overload/rate-limit error (`HTTP 429` / `5xx`), the chunk is halved and retried recursively. Fragments below 600 chars that still fail use the raw ASR text so the job can continue.
 
 **LLM call retries:** `lib/meetingPipeline/llm.js` retries up to 4 times on transport blips (`EAI_AGAIN`, timeouts, etc.) and on HTTP 429/5xx, with exponential backoff and `Retry-After` honored when present.
+
+**Escalating empty-content guard:** empty-content validation errors carry their `finishReason`. On `length` (truncation) or reasoning-only output (a reasoning model that spent the whole budget thinking), the next attempt **doubles `max_tokens`** (cap 32768) instead of re-sending the identical doomed payload; plain stop-empty responses retry at the same budget. After exhaustion the specific diagnosis surfaces in the job error. `MEETING_LLM_REASONING_EFFORT` sends a `reasoning_effort` hint (`minimal|low|medium|high`) for reasoning models.
 
 Failed jobs store errors as `{step}: {message}` (e.g. `clean_chunk_1_of_4: chunk 1/4: ...`) so the UI can show which stage broke.
 
@@ -426,6 +475,38 @@ PersonalDash is a PWA with offline support and push notifications.
 - `Dockerfile` copies `prisma/` and `prisma.config.ts` into runner stage
 - `docker-entrypoint.sh` runs `prisma migrate deploy` before starting server
 - CORS headers configured in `next.config.mjs` for manifest, sw.js, and icons
+
+## Chat surfaces and Native Chat
+
+`/chat` is the React chat client over the Hermes gateway WebSocket
+(JSON-RPC) plus REST bootstrap. `/chat-native` is an optional alternative
+that mounts the Hermes desktop chat shell (`mountHermesChat`) directly in
+the browser:
+
+- `lib/hermes/nativeLoader.js` fetches
+  `/hermes/native-chat-assets/manifest.json` with `cache: 'no-store'` and
+  loads the versioned entry + hashed chunks published by
+  `scripts/publish-native-assets.sh`.
+- `lib/hermes/nativeMount.js` assembles mount options: gateway base
+  `/hermes`, the session token from `/api/hermes/bootstrap` (per-tab
+  `sessionStorage` grant, one-use WS tickets — the token never appears in
+  URLs), file adapters, and the tier catalog.
+- `lib/hermes/nativeFileLinks.js` maps transcript host paths under the
+  configured vault/exchange roots to same-origin dashboard URLs (files
+  preview drawer, download endpoints); traversal, hidden segments,
+  `Secrets/`, and query strings are rejected, and unmapped paths stay text.
+- `lib/hermes/nativeModelTiers.js` decorates the model picker with
+  `tier:*` rows mapped back to real provider/model pairs on selection.
+
+This surface depends on a specific Hermes backend version floor (patched
+`v0.23.1` or newer reviewed builds) and published shell assets — see
+[README → Native Chat compatibility floor](../README.md#native-chat-compatibility-floor).
+
+Chat messages also linkify bare host paths in prose
+(`lib/hermes/linkifyPaths.js` + `rehypeLinkify.js`, extension-aware for
+multi-word vault filenames) and rewrite markdown-linked vault paths to the
+viewer (`lib/hermes/markdownLinks.js`). The composer accepts drag-and-drop
+attachments, and external links open in a new browser tab.
 
 ## Kanban Board Statuses
 

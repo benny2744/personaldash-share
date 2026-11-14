@@ -46,7 +46,7 @@ export async function PATCH(request, { params }) {
       return NextResponse.json({ error: 'Meeting not found' }, { status: 404 });
     }
 
-    const { meetingType, meetingDate, attendees, project, area, actionItems, decisions } = updates;
+    const { meetingType, meetingDate, attendees, project, area, actionItems, decisions, calendarEvent } = updates;
 
     const writebackUpdates = {};
     const dbUpdates = {};
@@ -166,6 +166,40 @@ export async function PATCH(request, { params }) {
     if (decisions !== undefined && decisions !== meeting.decisions) {
       writebackUpdates.decisions = decisions ?? null;
       dbUpdates.decisions = decisions;
+    }
+
+    // Calendar link is DB-ONLY — deliberately absent from writebackUpdates so
+    // the note frontmatter is never touched. `null` unlinks.
+    if (calendarEvent !== undefined) {
+      if (calendarEvent === null) {
+        dbUpdates.calendarEventUid = null;
+        dbUpdates.calendarEventStartAt = null;
+        dbUpdates.calendarEventSource = null;
+        dbUpdates.calendarEventSummary = null;
+      } else if (
+        typeof calendarEvent === 'object' &&
+        typeof calendarEvent.uid === 'string' &&
+        calendarEvent.uid.trim()
+      ) {
+        const startAt = new Date(calendarEvent.startAt || '');
+        if (Number.isNaN(startAt.getTime())) {
+          return errorResponse('calendarEvent.startAt must be a valid date', 400);
+        }
+        const source =
+          calendarEvent.source === 'local' ? 'local' : 'caldav';
+        dbUpdates.calendarEventUid = calendarEvent.uid.trim();
+        dbUpdates.calendarEventStartAt = startAt;
+        dbUpdates.calendarEventSource = source;
+        dbUpdates.calendarEventSummary =
+          typeof calendarEvent.summary === 'string' && calendarEvent.summary.trim()
+            ? calendarEvent.summary.trim()
+            : null;
+      } else {
+        return errorResponse(
+          'calendarEvent must be null or {uid, startAt, source?, summary?}',
+          400,
+        );
+      }
     }
 
     if (Object.keys(dbUpdates).length === 0) {

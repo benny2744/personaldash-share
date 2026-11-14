@@ -13,16 +13,21 @@ import {
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
+import {
+  ATTACH_ACCEPT,
+  readDroppedFiles,
+  stageAttachments,
+} from '@/lib/hermes/attachments';
 import { VOICE_MAX_SECONDS } from '@/lib/hermes/voiceRecording';
 import useVoiceDictation from '@/hooks/useVoiceDictation';
 import ComposerGrip from '@/components/chat/ComposerGrip';
 import ModelPicker from './ModelPicker';
 import { cn } from '@/lib/utils';
 
-const ATTACH_ACCEPT =
-  'image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.rtf,.txt,.md,.markdown,.log,.csv,.tsv,.json,.xml,.yaml,.yml,.html,.htm';
-const MAX_ATTACH_BYTES = 50 * 1024 * 1024;
-const MAX_ATTACH_COUNT = 5;
+/** Only file drags are attachment drops; text drags keep native textarea behavior. */
+function isFileDrag(event) {
+  return Array.from(event.dataTransfer?.types || []).includes('Files');
+}
 
 export default function Composer({
   value,
@@ -46,9 +51,15 @@ export default function Composer({
 }) {
   const fileRef = useRef(null);
   const textareaRef = useRef(null);
+  const dragDepthRef = useRef(0);
   const [files, setFiles] = useState([]);
+  // Async drop reads resolve after the event; use the latest staged list so a
+  // user's immediate badge removal is not resurrected by a slow entry callback.
+  const filesRef = useRef(files);
+  filesRef.current = files;
   const [fileError, setFileError] = useState('');
   const [processingFiles, setProcessingFiles] = useState([]);
+  const [dragOver, setDragOver] = useState(false);
   // null = auto-grow with content (CSS-capped); a number = manual height set
   // by dragging the grip. Manual height never exceeds 55dvh via CSS min().
   const manualHeight =
@@ -72,6 +83,11 @@ export default function Composer({
     onReset: (baseText) => onChange?.(baseText),
   });
   const { voiceState, voiceError, elapsed, micEnabled } = voice;
+
+  // Same gating as the paperclip: running turns may still stage the next
+  // message's attachments, but bootstrap/switch, offline, and recording do not.
+  const attachmentsUnavailable =
+    disabled || offline || voiceState === 'recording';
 
   const canSend =
     !disabled &&
@@ -114,15 +130,108 @@ export default function Composer({
     onChange?.(nextValue);
   }
 
+  function addIncomingFiles(incoming, extraErrors = []) {
+    const { files: nextFiles, errors } = stageAttachments(
+      filesRef.current,
+      incoming,
+    );
+    const allErrors = [...extraErrors, ...errors];
+    setFiles(nextFiles);
+    setFileError(allErrors.join(' '));
+  }
+
+  function resetFileDrag() {
+    dragDepthRef.current = 0;
+    setDragOver(false);
+  }
+
+  function handleDragEnter(event) {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  }
+
+  function handleDragOver(event) {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) {
+      // Keep copy even when staging is unavailable so drop still fires and can
+      // explain the refusal instead of silently opening the file in the browser.
+      event.dataTransfer.dropEffect = 'copy';
+    }
+  }
+
+  function handleDragLeave(event) {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    dragDepthRef.current -= 1;
+    if (dragDepthRef.current <= 0) resetFileDrag();
+  }
+
+  function handleDrop(event) {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    resetFileDrag();
+    if (attachmentsUnavailable) {
+      setFileError('Attachments are unavailable right now.');
+      return;
+    }
+    readDroppedFiles(event.dataTransfer)
+      .then(({ files: droppedFiles, directories, unreadable }) => {
+        const errors = [];
+        if (directories.length > 0) {
+          errors.push(`Folders aren't supported: ${directories.join(', ')}`);
+        }
+        if (unreadable.length > 0) {
+          errors.push(`Could not read: ${unreadable.join(', ')}`);
+        }
+        addIncomingFiles(droppedFiles, errors);
+      })
+      .catch(() => {
+        setFileError('Could not read the dropped files.');
+      });
+  }
+
+  function handleFileSelection(event) {
+    const selected = Array.from(event.target.files || []);
+    addIncomingFiles(selected);
+    event.target.value = '';
+  }
+
   return (
-    <div className="border-t border-[var(--border)] bg-[var(--surface-card)] px-3 py-3 sm:px-4">
+    <div
+      className="relative border-t border-[var(--border)] bg-[var(--surface-card)] px-3 py-3 sm:px-4"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragOver ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-2 border-dashed border-[color:color-mix(in_srgb,var(--accent)_55%,transparent)] bg-[color:color-mix(in_srgb,var(--surface-card)_88%,transparent)]"
+        >
+          <span className="rounded-full bg-[var(--accent-muted)] px-3 py-1 text-xs font-semibold text-[var(--accent)]">
+            {attachmentsUnavailable
+              ? 'Attachments unavailable'
+              : 'Drop files to attach'}
+          </span>
+        </div>
+      ) : null}
       <ComposerGrip
         targetRef={textareaRef}
         height={manualHeight}
         onChange={onComposerHeightChange}
         onReset={() => onComposerHeightChange?.(null)}
       />
-      {(statusText || offline || voiceError || fileError || voiceState === 'recording' || liveVoice?.active || liveVoice?.error) && (
+      {(statusText ||
+        offline ||
+        voiceError ||
+        fileError ||
+        voiceState === 'recording' ||
+        liveVoice?.active ||
+        liveVoice?.error) && (
         <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
           {offline ? <span>Offline — sending disabled</span> : null}
           {!offline && statusText ? <span>{statusText}</span> : null}
@@ -152,7 +261,9 @@ export default function Composer({
             <span className="text-[var(--error)]">{voiceError}</span>
           ) : null}
           {fileError ? (
-            <span className="text-[var(--error)]">{fileError}</span>
+            <span aria-live="polite" className="text-[var(--error)]">
+              {fileError}
+            </span>
           ) : null}
         </div>
       )}
@@ -191,28 +302,7 @@ export default function Composer({
           accept={ATTACH_ACCEPT}
           className="hidden"
           multiple
-          onChange={(event) => {
-            const selected = Array.from(event.target.files || []);
-            const oversized = selected.filter(
-              (file) => file.size > MAX_ATTACH_BYTES,
-            );
-            if (oversized.length > 0) {
-              setFileError(
-                `Too large (max 50 MB): ${oversized.map((file) => file.name).join(', ')}`,
-              );
-            } else {
-              setFileError('');
-            }
-            const allowed = selected.filter(
-              (file) => file.size <= MAX_ATTACH_BYTES,
-            );
-            if (allowed.length) {
-              setFiles((current) =>
-                [...current, ...allowed].slice(0, MAX_ATTACH_COUNT),
-              );
-            }
-            event.target.value = '';
-          }}
+          onChange={handleFileSelection}
         />
         <Textarea
           ref={textareaRef}
@@ -229,9 +319,7 @@ export default function Composer({
           }
           className={cn(
             'w-full resize-none overflow-y-auto bg-[var(--surface-container-low)]',
-            manualHeight != null
-              ? 'min-h-0'
-              : 'min-h-[52px] max-h-40',
+            manualHeight != null ? 'min-h-0' : 'min-h-[52px] max-h-40',
           )}
           style={
             manualHeight != null
@@ -299,11 +387,15 @@ export default function Composer({
               variant={liveVoice.active ? 'destructive' : 'ghost'}
               className={cn(
                 'shrink-0',
-                liveVoice.active && liveVoice.status === 'listening' && 'animate-pulse',
+                liveVoice.active &&
+                  liveVoice.status === 'listening' &&
+                  'animate-pulse',
               )}
               disabled={disabled || offline || voiceState === 'recording'}
               onClick={liveVoice.onToggle}
-              aria-label={liveVoice.active ? 'End live voice' : 'Start live voice'}
+              aria-label={
+                liveVoice.active ? 'End live voice' : 'Start live voice'
+              }
               title={
                 liveVoice.active
                   ? `End live voice (${liveVoice.status})`

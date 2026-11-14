@@ -1,0 +1,930 @@
+From e1acf47029677fe936656c44b32b4e4367779f2b Mon Sep 17 00:00:00 2001
+From: WorkDash Contributors <workdash@example.com>
+Date: Fri, 13 Nov 2026 21:32:59 +0800
+Subject: [PATCH 1/3] feat(desktop): connect file adapters and tier rows in the
+ native chat shell
+
+Mount options supply file-link adapters and a tier catalog. The picker maps a tier row to the real provider, and a new draft seeds from the fast tier.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ .../app/session/hooks/use-model-controls.ts   | 14 ++-
+ .../src/app/shell/model-catalog-menu.tsx      | 41 +++++++--
+ .../components/assistant-ui/markdown-text.tsx | 20 +++-
+ apps/desktop/src/components/model-picker.tsx  | 12 ++-
+ apps/desktop/src/lib/model-options.ts         | 11 ++-
+ .../file-adapters.markdown.test.tsx           | 32 +++++++
+ .../src/native-chat/file-adapters.test.tsx    | 39 ++++++++
+ .../desktop/src/native-chat/file-adapters.tsx | 59 ++++++++++++
+ apps/desktop/src/native-chat/index.test.ts    | 44 +++++++++
+ apps/desktop/src/native-chat/index.tsx        | 73 +++++++++++++++
+ .../src/native-chat/model-tiers.test.ts       | 92 +++++++++++++++++++
+ apps/desktop/src/native-chat/model-tiers.ts   | 72 +++++++++++++++
+ apps/desktop/src/native-chat/runtime.test.tsx | 62 +++++++++++++
+ apps/desktop/src/native-chat/runtime.tsx      | 45 +++++++++
+ apps/desktop/vite.native-chat.config.ts       | 29 ++++++
+ 15 files changed, 622 insertions(+), 23 deletions(-)
+ create mode 100644 apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
+ create mode 100644 apps/desktop/src/native-chat/file-adapters.test.tsx
+ create mode 100644 apps/desktop/src/native-chat/file-adapters.tsx
+ create mode 100644 apps/desktop/src/native-chat/index.test.ts
+ create mode 100644 apps/desktop/src/native-chat/index.tsx
+ create mode 100644 apps/desktop/src/native-chat/model-tiers.test.ts
+ create mode 100644 apps/desktop/src/native-chat/model-tiers.ts
+ create mode 100644 apps/desktop/src/native-chat/runtime.test.tsx
+ create mode 100644 apps/desktop/src/native-chat/runtime.tsx
+ create mode 100644 apps/desktop/vite.native-chat.config.ts
+
+diff --git a/apps/desktop/src/app/session/hooks/use-model-controls.ts b/apps/desktop/src/app/session/hooks/use-model-controls.ts
+index fc6b804c13..4098d1a88b 100644
+--- a/apps/desktop/src/app/session/hooks/use-model-controls.ts
++++ b/apps/desktop/src/app/session/hooks/use-model-controls.ts
+@@ -13,6 +13,7 @@ import {
+   modelOptionsQueryKey,
+   requestModelOptions
+ } from '@/lib/model-options'
++import { getNativeModelTiers, preferredDraftModel } from '@/native-chat/model-tiers'
+ import { noteQueuedLaunchPick } from '@/store/composer-queued-pick'
+ import { notify, notifyError } from '@/store/notifications'
+ import { $activeGatewayProfile } from '@/store/profile'
+@@ -203,7 +204,18 @@ export function useModelControls({
+           }
+         }
+ 
+-        const result = await getGlobalModelInfo(profile)
++        const tiers = getNativeModelTiers()
++
++        if (tiers) {
++          try {
++            await requestModelOptions({ profile, request: requestGateway })
++          } catch {
++            // The profile default below still seeds the draft when the catalog is unreachable.
++          }
++        }
++
++        const seeded = preferredDraftModel(tiers?.defaultModel() ?? null, {})
++        const result = seeded ?? (await getGlobalModelInfo(profile))
+ 
+         if (
+           profileRefreshEpochRef.current !== profileRefreshEpoch ||
+diff --git a/apps/desktop/src/app/shell/model-catalog-menu.tsx b/apps/desktop/src/app/shell/model-catalog-menu.tsx
+index 61fb7c4eb6..a7aa38beb2 100644
+--- a/apps/desktop/src/app/shell/model-catalog-menu.tsx
++++ b/apps/desktop/src/app/shell/model-catalog-menu.tsx
+@@ -45,6 +45,7 @@ import { useI18n } from '@/i18n'
+ import { triggerHaptic } from '@/lib/haptics'
+ import { isSubmitEnter } from '@/lib/ime'
+ import { catalogProviderMatches, modelOptionsQueryKey, requestModelOptions } from '@/lib/model-options'
++import { resolveTierSelection, tierRowLabel } from '@/native-chat/model-tiers'
+ import { displayModelName, modelDisplayParts } from '@/lib/model-status-label'
+ import { accountResetMs, formatReset, modelResetMs } from '@/lib/provider-limit'
+ import { reasoningEffortLabel } from '@/lib/reasoning-effort'
+@@ -441,11 +442,17 @@ export function ModelCatalogMenu({
+     // is applied through setOptions below instead.
+     const variantFast = !(caps?.fast ?? false) && !!family.fastId
+     const targetId = variantFast && preset.fast === true ? family.fastId! : family.id
++    const resolved = resolveTierSelection(provider.slug, targetId)
+ 
+-    if ((await controller.select(targetId, provider.slug)) === false) {
++    if ((await controller.select(resolved?.model ?? targetId, resolved?.provider ?? provider.slug)) === false) {
+       return false
+     }
+ 
++    // A tier row names a real model. Speed presets belong to that model, not the synthetic id.
++    if (resolved) {
++      return true
++    }
++
+     const rememberedTier = preset.serviceTier ?? (preset.fast ? 'priority' : 'normal')
+ 
+     const tier =
+@@ -1039,14 +1046,22 @@ function ModelFamilyRow({
+ 
+   // The active id may be the base or its -fast sibling; either way this one
+   // family row represents both.
+-  const activeId =
+-    catalogProviderMatches(provider, current.provider) &&
+-    (current.model === family.id || current.model === family.fastId)
++  const resolved = resolveTierSelection(provider.slug, family.id)
++  const tierCurrent = Boolean(
++    resolved &&
++      current.model === resolved.model &&
++      catalogProviderMatches({ slug: resolved.provider, name: resolved.provider }, current.provider)
++  )
++  const activeId = tierCurrent
++    ? family.id
++    : catalogProviderMatches(provider, current.provider) &&
++        (current.model === family.id || current.model === family.fastId)
+       ? current.model
+       : null
+ 
+   const isCurrent = activeId !== null
+-  const { name, tag } = modelDisplayParts(family.id)
++  const tierLabel = tierRowLabel(provider, family.id)
++  const { name, tag } = tierLabel ? { name: tierLabel, tag: '' } : modelDisplayParts(family.id)
+   const decoration = useModelMenuRowDecoration({ label: name, model: family.id, provider: provider.slug })
+   const caps = provider.capabilities?.[family.id]
+   const limit = familyLimit(provider, family, isCurrent)
+@@ -1207,12 +1222,20 @@ function ModelFamilyRow({
+         effortWire={isCurrent ? current.effortWire : undefined}
+         fastControl={fastControl}
+         isActive={isCurrent}
+-        model={family.id}
+-        onSelectModel={nextModel => controller.select(nextModel, provider.slug)}
++        model={resolved?.model ?? family.id}
++        onSelectModel={nextModel => {
++          const next = resolveTierSelection(provider.slug, nextModel)
++
++          return controller.select(next?.model ?? nextModel, next?.provider ?? provider.slug)
++        }}
+         onSetOptions={patch =>
+-          controller.setOptions(patch, { isActive: isCurrent, model: family.id, provider: provider.slug })
++          controller.setOptions(patch, {
++            isActive: isCurrent,
++            model: resolved?.model ?? family.id,
++            provider: resolved?.provider ?? provider.slug
++          })
+         }
+-        provider={provider.slug}
++        provider={resolved?.provider ?? provider.slug}
+         reasoning={caps?.reasoning ?? true}
+         serviceTier={effTier}
+         ultrafastSupported={controller.allowSpeed !== false && (caps?.ultrafast ?? false)}
+diff --git a/apps/desktop/src/components/assistant-ui/markdown-text.tsx b/apps/desktop/src/components/assistant-ui/markdown-text.tsx
+index 1d1457a647..6624e30bbb 100644
+--- a/apps/desktop/src/components/assistant-ui/markdown-text.tsx
++++ b/apps/desktop/src/components/assistant-ui/markdown-text.tsx
+@@ -22,6 +22,7 @@ import {
+ import { defaultRemarkPlugins } from 'streamdown'
+ 
+ import { useSessionView } from '@/app/chat/session-view'
++import { useNativeFileAdapter } from '@/native-chat/file-adapters'
+ import { ExpandableBlock } from '@/components/chat/expandable-block'
+ import { PreviewAttachment } from '@/components/chat/preview-attachment'
+ import { chunkByLines, SyntaxHighlighter } from '@/components/chat/shiki-highlighter'
+@@ -304,6 +305,13 @@ function PreviewOnlyMarkdownLink({ children, className, href }: ComponentProps<'
+ }
+ 
+ function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a'>) {
++  const adapter = useNativeFileAdapter()
++  // Markdown preprocessing protects file destinations as internal fragment URLs.
++  const hostHref = adapter.resolve(previewTargetFromMarkdownHref(href) ?? mediaPathFromMarkdownHref(href) ?? href)
++  if (hostHref) {
++    return <a className={cn('ref wrap-anywhere', className)} href={hostHref} rel="noopener noreferrer" target="_blank">{children}</a>
++  }
++
+   const mediaPath = mediaPathFromMarkdownHref(href)
+ 
+   if (mediaPath) {
+@@ -674,6 +682,8 @@ function MarkdownTextSurface({
+   textDirection
+ }: MarkdownTextSurfaceProps) {
+   const { status, text } = useMessagePartText()
++  const nativeFiles = useNativeFileAdapter()
++  const decorate = (children: ReactNode) => previewOnly ? (decorateText ? decorateText(children) : children) : nativeFiles.decorate(decorateText ? decorateText(children) : children)
+   // List/quote boxes resolve from content under Auto (see the ul/ol/blockquote
+   // notes below); an explicit choice replaces that vote rather than nesting it.
+   const boxDir = textDirection ?? 'auto'
+@@ -709,10 +719,10 @@ function MarkdownTextSurface({
+         ),
+         p: ({ children, ...props }: ComponentProps<'p'>) =>
+           previewOnly ? (
+-            <p {...props}>{decorateText ? decorateText(children) : children}</p>
++            <p {...props}>{decorate(children)}</p>
+           ) : (
+             <MarkdownParagraph {...props} scratchpad={scratchpad} streaming={isStreaming}>
+-              {decorateText ? decorateText(children) : children}
++              {decorate(children)}
+             </MarkdownParagraph>
+           ),
+         a: previewOnly ? PreviewOnlyMarkdownLink : MarkdownLink,
+@@ -762,7 +772,7 @@ function MarkdownTextSurface({
+         ),
+         li: ({ children, className, ...props }: ComponentProps<'li'>) => (
+           <li className={cn('leading-(--dt-line-height)', className)} {...props}>
+-            {decorateText ? decorateText(children) : children}
++            {decorate(children)}
+           </li>
+         ),
+         // Columns are drag-resizable; the widths live outside the transcript
+@@ -781,7 +791,7 @@ function MarkdownTextSurface({
+             )}
+             {...props}
+           >
+-            {decorateText ? decorateText(children) : children}
++            {decorate(children)}
+           </td>
+         ),
+         img: previewOnly ? ({ alt }: ComponentProps<'img'>) => <span>{alt}</span> : MarkdownImage,
+@@ -812,7 +822,7 @@ function MarkdownTextSurface({
+           )
+         }
+       }) as StreamdownTextComponents,
+-    [boxDir, decorateText, disableArtifacts, isStreaming, previewOnly, scratchpad]
++    [boxDir, decorateText, disableArtifacts, isStreaming, previewOnly, scratchpad, nativeFiles]
+   )
+ 
+   if (text.length > MAX_MARKDOWN_CHARS) {
+diff --git a/apps/desktop/src/components/model-picker.tsx b/apps/desktop/src/components/model-picker.tsx
+index f6b9f1c58e..cb4ef41b19 100644
+--- a/apps/desktop/src/components/model-picker.tsx
++++ b/apps/desktop/src/components/model-picker.tsx
+@@ -15,6 +15,7 @@ import { type ReactElement, useMemo, useRef, useState } from 'react'
+ 
+ import { useI18n } from '@/i18n'
+ import { catalogProviderMatches, modelOptionsQueryKey, requestModelOptions } from '@/lib/model-options'
++import { resolveTierSelection, tierRowLabel } from '@/native-chat/model-tiers'
+ import { currentPickerSelection } from '@/lib/model-status-label'
+ import { accountResetMs, formatReset, modelResetMs } from '@/lib/provider-limit'
+ import { foldIncludes, normalize } from '@/lib/text'
+@@ -158,7 +159,7 @@ export function ModelPickerDialog({
+     : null
+ 
+   const selectModel = (provider: ModelOptionProvider, model: string) => {
+-    onSelect({ provider: provider.slug, model })
++    onSelect(resolveTierSelection(provider.slug, model) ?? { provider: provider.slug, model })
+     onOpenChange(false)
+   }
+ 
+@@ -357,7 +358,12 @@ function ModelResults({
+         const accountLimited = accountResetMs(provider) !== null
+ 
+         const renderModel = (model: string) => {
+-          const isCurrent = model === currentModel && catalogProviderMatches(provider, currentProvider)
++          const resolved = resolveTierSelection(provider.slug, model)
++          const label = tierRowLabel(provider, model) ?? model
++          const isCurrent = resolved
++            ? resolved.model === currentModel &&
++              catalogProviderMatches({ name: resolved.provider, slug: resolved.provider }, currentProvider)
++            : model === currentModel && catalogProviderMatches(provider, currentProvider)
+           const price = provider.pricing?.[model]
+           const locked = unavailable.has(model)
+           const resetMs = modelResetMs(provider, model)
+@@ -387,7 +393,7 @@ function ModelResults({
+               value={`${provider.slug}:${model}`}
+             >
+               <span className={cn('min-w-0 flex-1 truncate', dimmed && !isCurrent && 'text-muted-foreground')}>
+-                <HighlightMatches foldSeparators query={search} text={model} />
++                <HighlightMatches foldSeparators query={search} text={label} />
+               </span>
+               {loadProgress && (
+                 <span className="flex shrink-0 items-center gap-1.5" title={copy.loadingIntoMemory}>
+diff --git a/apps/desktop/src/lib/model-options.ts b/apps/desktop/src/lib/model-options.ts
+index 97f9e765d5..36e3f0c83d 100644
+--- a/apps/desktop/src/lib/model-options.ts
++++ b/apps/desktop/src/lib/model-options.ts
+@@ -1,6 +1,7 @@
+ import type { ModelCapabilities, ModelOptionProvider, ModelOptionsResult } from '@hermes/shared'
+ 
+ import { getGlobalModelOptions, type HermesGateway } from '@/hermes'
++import { decorateWithNativeTiers } from '@/native-chat/model-tiers'
+ 
+ type CatalogProviderIdentity = Partial<Pick<ModelOptionProvider, 'aliases' | 'name'>> &
+   Pick<ModelOptionProvider, 'slug'>
+@@ -188,7 +189,7 @@ export async function requestModelOptions({
+     }
+ 
+     if (gatewayOptions && hasSelectableModels(gatewayOptions)) {
+-      return gatewayOptions
++      return decorateWithNativeTiers(gatewayOptions)
+     }
+ 
+     // An owner-routed dispatcher can name a different registry connection than
+@@ -201,11 +202,11 @@ export async function requestModelOptions({
+         const restOptions = await restModelOptions(explicitOnly, refresh, profile)
+ 
+         if (hasSelectableModels(restOptions)) {
+-          return {
++          return decorateWithNativeTiers({
+             ...restOptions,
+             ...(gatewayOptions?.provider ? { provider: gatewayOptions.provider } : {}),
+             ...(gatewayOptions?.model ? { model: gatewayOptions.model } : {})
+-          }
++          })
+         }
+       } catch {
+         // Preserve the gateway result (or its original error) when the recovery
+@@ -214,11 +215,11 @@ export async function requestModelOptions({
+     }
+ 
+     if (gatewayOptions) {
+-      return gatewayOptions
++      return decorateWithNativeTiers(gatewayOptions)
+     }
+ 
+     throw gatewayError
+   }
+ 
+-  return restModelOptions(explicitOnly, refresh, profile)
++  return decorateWithNativeTiers(await restModelOptions(explicitOnly, refresh, profile))
+ }
+diff --git a/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx b/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
+new file mode 100644
+index 0000000000..2e5b1657b7
+--- /dev/null
++++ b/apps/desktop/src/native-chat/file-adapters.markdown.test.tsx
+@@ -0,0 +1,32 @@
++// @vitest-environment jsdom
++import { atom } from 'nanostores'
++import { cleanup, render, waitFor } from '@testing-library/react'
++import { afterEach, describe, expect, it } from 'vitest'
++import { PRIMARY_SESSION_VIEW, SessionViewProvider } from '@/app/chat/session-view'
++import { MarkdownTextContent } from '@/components/assistant-ui/markdown-text'
++import { NativeFileAdapterContext } from './file-adapters'
++
++const path = '/lab/vault/note.md'
++const dest = '/files?preview=note.md'
++const adapters = {
++  resolveFileLink: (href: string, owner: string) => href === path && owner === '/native-hermes' ? { href: dest, kind: 'vault' } : null,
++  tokenizeFilePaths: (text: string, owner: string) => {
++    const pos = text.indexOf(path)
++    return pos < 0 || owner !== '/native-hermes' ? [{ type: 'text' as const, value: text }] : [
++      { type: 'text' as const, value: text.slice(0, pos) },
++      { type: 'link' as const, value: path, path, href: dest },
++      { type: 'text' as const, value: text.slice(pos + path.length) }
++    ]
++  }
++}
++const view = { ...PRIMARY_SESSION_VIEW, $storedId: atom<string | null>('stored'), $runtimeId: atom<string | null>('runtime') }
++afterEach(cleanup)
++describe('native adapter through real markdown renderer', () => {
++  it('links plain text and markdown links but never code or foreign web links', async () => {
++    const text = `File ${path}\n\n[report](${path}) and [external](https://example.com)\n\n\`${path}\`\n\n\`\`\`text\n${path}\n\`\`\``
++    const { container } = render(<SessionViewProvider value={view}><NativeFileAdapterContext.Provider value={{ adapters, ownerForSession: (s, r) => s === 'stored' && r === 'runtime' ? '/native-hermes' : null }}><MarkdownTextContent text={text} isRunning={false} /></NativeFileAdapterContext.Provider></SessionViewProvider>)
++    await waitFor(() => expect(container.querySelectorAll('a[href="/files?preview=note.md"]')).toHaveLength(2))
++    expect(container.querySelector('code a')).toBeNull()
++    expect(container.querySelector('a[href="https://example.com/"]')).not.toBeNull()
++  })
++})
+diff --git a/apps/desktop/src/native-chat/file-adapters.test.tsx b/apps/desktop/src/native-chat/file-adapters.test.tsx
+new file mode 100644
+index 0000000000..8acf997e4a
+--- /dev/null
++++ b/apps/desktop/src/native-chat/file-adapters.test.tsx
+@@ -0,0 +1,39 @@
++// @vitest-environment jsdom
++import { atom } from 'nanostores'
++import { renderToStaticMarkup } from 'react-dom/server'
++import { describe, expect, it, vi } from 'vitest'
++import { NativeFileAdapterContext, safeHostHref, useNativeFileAdapter } from './file-adapters'
++
++vi.mock('@/app/chat/session-view', () => ({ useSessionView: () => ({ $storedId: atom('stored'), $runtimeId: atom('runtime') }) }))
++
++const path = '/lab/vault/中文 My note.md'
++const href = '/files?preview=%E4%B8%AD%E6%96%87%20My%20note.md'
++const resolveFileLink = vi.fn((value: string, owner: string) => value === path && owner === '/native-hermes' ? { href, kind: 'vault-preview' } : null)
++const tokenizeFilePaths = (text: string, owner: string) => text === path && owner === '/native-hermes'
++  ? [{ type: 'link' as const, value: text, path, href }]
++  : [{ type: 'text' as const, value: text }]
++function Surface() {
++  const adapter = useNativeFileAdapter()
++  return <><span data-href={adapter.resolve(path) ?? ''} />{adapter.decorate([path, <code key="code">{path}</code>, <a key="a" href="https://example.com">{path}</a>])}</>
++}
++const render = (owner: string | null) => renderToStaticMarkup(<NativeFileAdapterContext.Provider value={{
++  adapters: { resolveFileLink, tokenizeFilePaths }, ownerForSession: (stored, runtime) => stored === 'stored' && runtime === 'runtime' ? owner : null
++}}><Surface /></NativeFileAdapterContext.Provider>)
++
++describe('native file adapter', () => {
++  it('maps only a proven gateway and preserves CJK, spaces, inline code and existing links', () => {
++    const html = render('/native-hermes')
++    expect(html).toContain(`data-href="${href}"`)
++    expect(html).toContain(`<code>${path}</code>`)
++    expect(html).toContain(`<a href="https://example.com">${path}</a>`)
++    expect((html.match(/href="\/files\?/g) ?? [])).toHaveLength(2)
++  })
++  it('leaves unknown and foreign owners with native behavior', () => {
++    expect(render(null)).not.toContain('/files?')
++    expect(render('/other')).not.toContain('/files?')
++  })
++  it('rejects unsafe adapter URLs', () => {
++    for (const bad of ['javascript:alert(1)', '//evil.test/x', '/\\evil.test', '/x\nfoo']) expect(safeHostHref(bad)).toBe(false)
++    expect(safeHostHref('/files?preview=x')).toBe(true)
++  })
++})
+diff --git a/apps/desktop/src/native-chat/file-adapters.tsx b/apps/desktop/src/native-chat/file-adapters.tsx
+new file mode 100644
+index 0000000000..265d9228ce
+--- /dev/null
++++ b/apps/desktop/src/native-chat/file-adapters.tsx
+@@ -0,0 +1,59 @@
++import { useStore } from '@nanostores/react'
++import { createContext, Fragment, type ReactNode, useContext } from 'react'
++import { useSessionView } from '@/app/chat/session-view'
++
++type Segment = { type: 'text'; value: string } | { type: 'link'; value: string; href: string; path: string }
++export interface NativeFileAdapters {
++  resolveFileLink: (href: string, owner: string) => { href: string; kind: string } | null
++  tokenizeFilePaths: (text: string, owner: string) => Segment[]
++}
++export interface NativeFileAdapterScope {
++  adapters: NativeFileAdapters
++  /** Return the gateway path only for a session whose exact backend is proven. */
++  ownerForSession: (storedId: string | null, runtimeId: string | null) => string | null
++}
++export const NativeFileAdapterContext = createContext<NativeFileAdapterScope | null>(null)
++
++/** This mount has one gateway. A session proves that owner; a blank draft does not. */
++export function nativeFileOwner(gatewayBasePath: string) {
++  return (storedId: string | null, runtimeId: string | null) =>
++    storedId || runtimeId ? gatewayBasePath : null
++}
++
++// Never let an adapter turn a transcript into script, cross-origin navigation,
++// protocol-relative navigation, or a browser-normalized backslash URL.
++export function safeHostHref(href: unknown): href is string {
++  return typeof href === 'string' && /^\/(?!\/)/.test(href) && !/[\\\x00-\x1f\x7f]/.test(href)
++}
++
++export function useNativeFileAdapter() {
++  const scope = useContext(NativeFileAdapterContext)
++  const view = useSessionView()
++  const storedId = useStore(view.$storedId)
++  const runtimeId = useStore(view.$runtimeId)
++  let owner: string | null = null
++  try { owner = scope?.ownerForSession(storedId, runtimeId) ?? null } catch { /* fail closed */ }
++  const resolve = (href: string | undefined) => {
++    if (!scope || !owner || !href || /^(?:https?:)?\/\//i.test(href)) return null
++    try {
++      const result = scope.adapters.resolveFileLink(href, owner)
++      return result && safeHostHref(result.href) ? result.href : null
++    } catch { return null }
++  }
++  const decorate = (children: ReactNode): ReactNode => {
++    if (!scope || !owner) return children
++    const convert = (text: string): ReactNode => {
++      try {
++        const parts = scope.adapters.tokenizeFilePaths(text, owner)
++        if (!Array.isArray(parts) || parts.map(part => part.value).join('') !== text) return text
++        return parts.map((part, i) => part.type === 'link' && safeHostHref(part.href) && resolve(part.path) === part.href
++          ? <a className="ref wrap-anywhere" href={part.href} key={i} rel="noopener noreferrer" target="_blank">{part.value}</a>
++          : <Fragment key={i}>{part.value}</Fragment>)
++      } catch { return text }
++    }
++    // Only direct strings; never descend into links, code, images or nested markup.
++    return Array.isArray(children) ? children.map(child => typeof child === 'string' ? convert(child) : child)
++      : typeof children === 'string' ? convert(children) : children
++  }
++  return { resolve, decorate }
++}
+diff --git a/apps/desktop/src/native-chat/index.test.ts b/apps/desktop/src/native-chat/index.test.ts
+new file mode 100644
+index 0000000000..8b9b3c58a5
+--- /dev/null
++++ b/apps/desktop/src/native-chat/index.test.ts
+@@ -0,0 +1,44 @@
++// @vitest-environment jsdom
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++const unmount = vi.fn()
++const mount = vi.fn(() => {
++  Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: {} })
++  return unmount
++})
++vi.mock('./runtime', () => ({ mount }))
++
++afterEach(() => {
++  document.head.replaceChildren()
++  delete (window as unknown as Record<string, unknown>).hermesDesktop
++  vi.resetModules()
++  vi.clearAllMocks()
++})
++
++describe('native chat host contract', () => {
++  it('uses gateway path and styles, guards overlap and permits same-gateway remount', async () => {
++    const { mountHermesChat } = await import('./index')
++    const { getNativeModelTiers } = await import('./model-tiers')
++    const modelTiers = { decorateModelOptions: (payload: never) => payload, resolveSelection: () => null, defaultModel: () => null }
++    const container = document.createElement('div')
++    const dispose = await mountHermesChat(container, { gatewayBasePath: '/native-hermes', styleUrls: ['/native-chat-assets/style.css'], initialSession: 'session-1', modelTiers })
++    expect((window as unknown as Record<string, unknown>).__HERMES_BASE_PATH__).toBe('/native-hermes')
++    expect(mount).toHaveBeenCalledWith(container, { adapters: undefined, gatewayBasePath: '/native-hermes', initialSession: 'session-1' })
++    expect(getNativeModelTiers()).toBe(modelTiers)
++    expect(document.head.querySelector('link')?.href).toContain('/native-chat-assets/style.css')
++    await expect(mountHermesChat(container)).rejects.toThrow('Only one')
++    dispose(); dispose()
++    expect(unmount).toHaveBeenCalledTimes(1)
++    expect(getNativeModelTiers()).toBeNull()
++    expect(document.head.querySelector('link')).toBeNull()
++    const again = await mountHermesChat(container, { gatewayBasePath: '/native-hermes' })
++    again()
++    await expect(mountHermesChat(container, { gatewayBasePath: '/other' })).rejects.toThrow('page reload')
++  })
++  it('rejects unsafe paths and stylesheet origins', async () => {
++    const { mountHermesChat } = await import('./index')
++    const container = document.createElement('div')
++    await expect(mountHermesChat(container, { gatewayBasePath: '//evil.test' })).rejects.toThrow('same-origin')
++    await expect(mountHermesChat(container, { styleUrls: ['https://evil.test/x.css'] })).rejects.toThrow('same-origin')
++  })
++})
+diff --git a/apps/desktop/src/native-chat/index.tsx b/apps/desktop/src/native-chat/index.tsx
+new file mode 100644
+index 0000000000..2d730d3b6b
+--- /dev/null
++++ b/apps/desktop/src/native-chat/index.tsx
+@@ -0,0 +1,73 @@
++import type { NativeFileAdapters } from './file-adapters'
++import { setNativeModelTiers, type NativeModelTiers } from './model-tiers'
++
++export interface NativeChatOptions {
++  gatewayBasePath?: string
++  basePath?: string
++  styleUrls?: string[]
++  initialSession?: string | null
++  adapters?: NativeFileAdapters
++  modelTiers?: NativeModelTiers
++}
++
++let mounted = false
++// The browser bridge and its stores are module singletons and outlive a React root.
++let bridgeBasePath: string | undefined
++
++export async function mountHermesChat(container: HTMLElement, options: NativeChatOptions = {}): Promise<() => void> {
++  if (mounted) throw new Error('Only one Hermes chat can be mounted per page')
++  const basePath = (options.gatewayBasePath ?? options.basePath ?? '/native-hermes').replace(/\/$/, '')
++  if (!/^\/(?!\/)[a-zA-Z0-9/_-]*$/.test(basePath)) throw new Error('gatewayBasePath must be a same-origin path')
++  if (bridgeBasePath !== undefined && bridgeBasePath !== basePath) throw new Error('Changing the Hermes gateway on remount requires a page reload')
++  if (window.hermesDesktop && bridgeBasePath === undefined) throw new Error('Hermes desktop bridge already installed on this page')
++  if (options.initialSession && !/^[a-zA-Z0-9_-]+$/.test(options.initialSession)) throw new Error('Invalid initial session')
++  const urls = (options.styleUrls ?? []).map(value => {
++    const url = new URL(value, window.location.href)
++    if (url.origin !== window.location.origin || !/^https?:$/.test(url.protocol)) throw new Error('Styles must be same-origin URLs')
++    return url.href
++  })
++  mounted = true
++  setNativeModelTiers(options.modelTiers ?? null)
++  const globals = window as Window & { __HERMES_AUTH_REQUIRED__?: boolean; __HERMES_BASE_PATH__?: string }
++  const previous = { auth: globals.__HERMES_AUTH_REQUIRED__, base: globals.__HERMES_BASE_PATH__ }
++  const links: HTMLLinkElement[] = []
++  globals.__HERMES_AUTH_REQUIRED__ = true
++  globals.__HERMES_BASE_PATH__ = basePath
++  try {
++    for (const href of urls) {
++      const link = document.createElement('link')
++      link.rel = 'stylesheet'
++      link.href = href
++      document.head.appendChild(link)
++      links.push(link)
++    }
++    const { mount } = await import('./runtime')
++    if (window.hermesDesktop) bridgeBasePath = basePath
++    const disposeRoot = mount(container, {
++      adapters: options.adapters,
++      gatewayBasePath: basePath,
++      initialSession: options.initialSession ?? undefined
++    })
++    if (window.hermesDesktop) bridgeBasePath = basePath
++    let disposed = false
++    return () => {
++      if (disposed) return
++      disposed = true
++      try { disposeRoot() } finally {
++        links.forEach(link => link.remove())
++        setNativeModelTiers(null)
++        mounted = false
++      }
++    }
++  } catch (error) {
++    links.forEach(link => link.remove())
++    setNativeModelTiers(null)
++    mounted = false
++    if (window.hermesDesktop) bridgeBasePath = basePath
++    else {
++      globals.__HERMES_AUTH_REQUIRED__ = previous.auth
++      globals.__HERMES_BASE_PATH__ = previous.base
++    }
++    throw error
++  }
++}
+diff --git a/apps/desktop/src/native-chat/model-tiers.test.ts b/apps/desktop/src/native-chat/model-tiers.test.ts
+new file mode 100644
+index 0000000000..e06dfa4b78
+--- /dev/null
++++ b/apps/desktop/src/native-chat/model-tiers.test.ts
+@@ -0,0 +1,92 @@
++import type { ModelOptionsResult } from '@hermes/shared'
++import { afterEach, describe, expect, it } from 'vitest'
++
++import { requestModelOptions } from '@/lib/model-options'
++
++import {
++  decorateWithNativeTiers,
++  getNativeModelTiers,
++  preferredDraftModel,
++  resolveTierSelection,
++  setNativeModelTiers,
++  tierRowLabel
++} from './model-tiers'
++
++const payload: ModelOptionsResult = {
++  model: 'profile-default',
++  provider: 'nous',
++  providers: [{ models: ['profile-default'], name: 'Nous', slug: 'nous' }]
++}
++
++afterEach(() => {
++  setNativeModelTiers(null)
++})
++
++describe('native tier registry', () => {
++  it('decorates the catalog, maps a tier row, and labels it', () => {
++    setNativeModelTiers({
++      decorateModelOptions: options => ({
++        ...options,
++        providers: [
++          { models: ['tier:fast'], name: 'Tiers', slug: 'tier', tier_labels: { 'tier:fast': 'fast' } },
++          ...(options.providers ?? [])
++        ]
++      }),
++      resolveSelection: row => (row.provider === 'tier' && row.model === 'tier:fast' ? { provider: 'openai-codex', model: 'gpt-6-luna' } : null),
++      defaultModel: () => ({ provider: 'openai-codex', model: 'gpt-6-luna', label: 'fast' })
++    })
++
++    const decorated = decorateWithNativeTiers(payload)
++
++    expect(decorated.providers[0]?.slug).toBe('tier')
++    expect(decorated.providers[1]?.slug).toBe('nous')
++    expect(resolveTierSelection('tier', 'tier:fast')).toEqual({ provider: 'openai-codex', model: 'gpt-6-luna' })
++    expect(resolveTierSelection('nous', 'profile-default')).toBeNull()
++    expect(tierRowLabel(decorated.providers[0]!, 'tier:fast')).toBe('fast')
++    expect(getNativeModelTiers()?.defaultModel()).toEqual({ provider: 'openai-codex', model: 'gpt-6-luna', label: 'fast' })
++  })
++
++  it('leaves the payload unchanged when no adapter is mounted or decoration throws', () => {
++    expect(decorateWithNativeTiers(payload)).toBe(payload)
++    setNativeModelTiers({
++      decorateModelOptions: () => {
++        throw new Error('bad tiers')
++      },
++      resolveSelection: () => {
++        throw new Error('bad row')
++      },
++      defaultModel: () => null
++    })
++    expect(decorateWithNativeTiers(payload)).toBe(payload)
++    expect(resolveTierSelection('tier', 'tier:fast')).toBeNull()
++  })
++
++  it('prefers the fast tier over the profile default for a new draft', () => {
++    expect(preferredDraftModel({ provider: 'openai-codex', model: 'gpt-6-luna' }, { model: 'hermes-4', provider: 'nous' })).toEqual({
++      provider: 'openai-codex',
++      model: 'gpt-6-luna'
++    })
++    expect(preferredDraftModel(null, { model: 'hermes-4', provider: 'nous' })).toEqual({
++      model: 'hermes-4',
++      provider: 'nous'
++    })
++    expect(preferredDraftModel(null, {})).toBeNull()
++  })
++
++  it('requestModelOptions applies the mounted decorator', async () => {
++    setNativeModelTiers({
++      decorateModelOptions: options => ({
++        ...options,
++        providers: [{ models: ['tier:fast'], name: 'Tiers', slug: 'tier' }, ...(options.providers ?? [])]
++      }),
++      resolveSelection: () => null,
++      defaultModel: () => null
++    })
++    const gateway = {
++      request: () => Promise.resolve(payload)
++    }
++    const result = await requestModelOptions({ gateway: gateway as never, sessionId: null })
++
++    expect(result.providers.map(provider => provider.slug)).toEqual(['tier', 'nous'])
++  })
++})
+diff --git a/apps/desktop/src/native-chat/model-tiers.ts b/apps/desktop/src/native-chat/model-tiers.ts
+new file mode 100644
+index 0000000000..c30ec52f81
+--- /dev/null
++++ b/apps/desktop/src/native-chat/model-tiers.ts
+@@ -0,0 +1,72 @@
++import type { ModelOptionsResult } from '@hermes/shared'
++
++/** Host-owned tier catalog. The shell stores it at mount and never imports WorkDash. */
++export interface NativeModelTiers {
++  decorateModelOptions: (payload: ModelOptionsResult) => ModelOptionsResult
++  resolveSelection: (row: { provider: string; model: string }) => { provider: string; model: string } | null
++  defaultModel: () => { provider: string; model: string; label?: string } | null
++}
++
++let current: NativeModelTiers | null = null
++
++export function setNativeModelTiers(next: NativeModelTiers | null) {
++  current = next
++}
++
++export function getNativeModelTiers(): NativeModelTiers | null {
++  return current
++}
++
++export function decorateWithNativeTiers(payload: ModelOptionsResult): ModelOptionsResult {
++  const tiers = current
++
++  if (!tiers) {
++    return payload
++  }
++
++  try {
++    const next = tiers.decorateModelOptions(payload)
++
++    return next?.providers ? next : payload
++  } catch {
++    return payload
++  }
++}
++
++/** Map a synthetic `tier:*` row back to the real provider and model. Other rows stay put. */
++export function resolveTierSelection(provider: string, model: string): { provider: string; model: string } | null {
++  try {
++    return current?.resolveSelection({ provider, model }) ?? null
++  } catch {
++    return null
++  }
++}
++
++export function tierRowLabel(provider: { slug: string; tier_labels?: unknown }, model: string): string | null {
++  if (provider.slug !== 'tier' || !provider.tier_labels || typeof provider.tier_labels !== 'object') {
++    return null
++  }
++
++  const label = (provider.tier_labels as Record<string, unknown>)[model]
++
++  return typeof label === 'string' && label ? label : null
++}
++
++/** A resolved fast-tier pick replaces the profile default for a new draft. */
++export function preferredDraftModel(
++  tierDefault: { model?: string; provider?: string } | null | undefined,
++  profileDefault: { model?: string | null; provider?: string | null }
++): { model: string; provider: string } | null {
++  if (tierDefault?.model && tierDefault.provider) {
++    return { model: tierDefault.model, provider: tierDefault.provider }
++  }
++
++  if (typeof profileDefault.model === 'string' || typeof profileDefault.provider === 'string') {
++    return {
++      model: typeof profileDefault.model === 'string' ? profileDefault.model : '',
++      provider: typeof profileDefault.provider === 'string' ? profileDefault.provider : ''
++    }
++  }
++
++  return null
++}
+diff --git a/apps/desktop/src/native-chat/runtime.test.tsx b/apps/desktop/src/native-chat/runtime.test.tsx
+new file mode 100644
+index 0000000000..a06d9503da
+--- /dev/null
++++ b/apps/desktop/src/native-chat/runtime.test.tsx
+@@ -0,0 +1,62 @@
++// @vitest-environment jsdom
++import { act } from 'react'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++vi.mock('../styles.css', () => ({}))
++vi.mock('../lib/browser-desktop-bridge', () => ({ installBrowserDesktopBridge: vi.fn() }))
++vi.mock('@/app/contrib/wiring', async () => {
++  const React = await import('react')
++  const { useLocation, useNavigate } = await import('react-router')
++  const { useSidebar } = await import('@/components/ui/sidebar')
++  const { NativeFileAdapterContext } = await import('./file-adapters')
++  return {
++    ContribWiring: ({ children }: { children: React.ReactNode }) => <>{children}</>,
++    WiredPane: ({ part }: { part: string }) => {
++      useSidebar()
++      const navigate = useNavigate()
++      const location = useLocation()
++      const scope = React.useContext(NativeFileAdapterContext)
++      const owner = scope?.ownerForSession('stored', 'runtime') ?? ''
++      const blank = scope?.ownerForSession(null, null) ?? 'none'
++      const href = owner ? scope?.adapters.resolveFileLink('/lab/vault/a.md', owner)?.href ?? '' : ''
++      return part === 'sidebar'
++        ? <button onClick={() => navigate('/session-2')}>Open session</button>
++        : <div data-blank={blank} data-href={href} data-owner={owner} data-testid="route">{location.pathname}</div>
++    }
++  }
++})
++vi.mock('@/components/error-boundary', () => ({ RootErrorBoundary: ({ children }: any) => children }))
++vi.mock('@/components/haptics-provider', () => ({ HapticsProvider: ({ children }: any) => children }))
++vi.mock('@/components/ui/tooltip', () => ({ RootTooltipProvider: ({ children }: any) => children, TooltipProvider: ({ children }: any) => children }))
++vi.mock('@/i18n/profile-provider', () => ({ ProfileI18nProvider: ({ children }: any) => children }))
++vi.mock('@/themes/context', () => ({ ThemeProvider: ({ children }: any) => children }))
++
++afterEach(() => { document.body.replaceChildren() })
++
++describe('native chat layout', () => {
++  it('renders the wired sidebar and routes session selection in the same router', async () => {
++    const { mount } = await import('./runtime')
++    const container = document.createElement('div')
++    document.body.append(container)
++    let dispose!: () => void
++    await act(async () => {
++      dispose = mount(container, {
++        adapters: {
++          resolveFileLink: (href, owner) => href === '/lab/vault/a.md' && owner === '/native-hermes' ? { href: '/files?preview=a.md', kind: 'vault-preview' } : null,
++          tokenizeFilePaths: text => [{ type: 'text', value: text }]
++        },
++        gatewayBasePath: '/native-hermes',
++        initialSession: 'session-1'
++      })
++    })
++    const route = container.querySelector('[data-testid="route"]')
++    expect(container.querySelector('aside[aria-label="Sessions"] button')).not.toBeNull()
++    expect(route?.textContent).toBe('/session-1')
++    expect(route?.getAttribute('data-owner')).toBe('/native-hermes')
++    expect(route?.getAttribute('data-href')).toBe('/files?preview=a.md')
++    expect(route?.getAttribute('data-blank')).toBe('none')
++    await act(async () => { container.querySelector('button')!.click() })
++    expect(container.querySelector('[data-testid="route"]')?.textContent).toBe('/session-2')
++    await act(async () => { dispose() })
++  })
++})
+diff --git a/apps/desktop/src/native-chat/runtime.tsx b/apps/desktop/src/native-chat/runtime.tsx
+new file mode 100644
+index 0000000000..0f40c11344
+--- /dev/null
++++ b/apps/desktop/src/native-chat/runtime.tsx
+@@ -0,0 +1,45 @@
++import '../styles.css'
++import { installBrowserDesktopBridge } from '../lib/browser-desktop-bridge'
++import { NativeFileAdapterContext, nativeFileOwner, type NativeFileAdapters } from './file-adapters'
++import { QueryClientProvider } from '@tanstack/react-query'
++import { createRoot } from 'react-dom/client'
++import { MemoryRouter } from 'react-router'
++import { ContribWiring, WiredPane } from '@/app/contrib/wiring'
++import { RootErrorBoundary } from '@/components/error-boundary'
++import { HapticsProvider } from '@/components/haptics-provider'
++import { SidebarProvider } from '@/components/ui/sidebar'
++import { RootTooltipProvider } from '@/components/ui/tooltip'
++import { ProfileI18nProvider } from '@/i18n/profile-provider'
++import { queryClient } from '@/lib/query-client'
++import { ThemeProvider } from '@/themes/context'
++
++export interface NativeRuntimeOptions {
++  adapters?: NativeFileAdapters
++  gatewayBasePath?: string
++  initialSession?: string
++}
++
++export function mount(container: HTMLElement, options: NativeRuntimeOptions = {}): () => void {
++  installBrowserDesktopBridge()
++  const root = createRoot(container)
++  const initialSession = options.initialSession
++  const scope = options.adapters
++    ? { adapters: options.adapters, ownerForSession: nativeFileOwner(options.gatewayBasePath || '/native-hermes') }
++    : null
++  const tree = <RootErrorBoundary><QueryClientProvider client={queryClient}><ProfileI18nProvider>
++    <ThemeProvider><HapticsProvider><RootTooltipProvider><MemoryRouter initialEntries={[initialSession ? `/${encodeURIComponent(initialSession)}` : '/']}>
++      <ContribWiring><SidebarProvider className="h-full min-h-0">
++        <div className="relative flex h-full min-h-0 w-full overflow-hidden">
++          <aside aria-label="Sessions" className="h-full min-h-0 w-64 shrink-0 overflow-hidden border-r border-(--ui-border)">
++            <WiredPane part="sidebar" />
++          </aside>
++          <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
++            <WiredPane part="chatRoutes" />
++          </main>
++        </div>
++      </SidebarProvider></ContribWiring>
++    </MemoryRouter></RootTooltipProvider></HapticsProvider></ThemeProvider>
++  </ProfileI18nProvider></QueryClientProvider></RootErrorBoundary>
++  root.render(scope ? <NativeFileAdapterContext.Provider value={scope}>{tree}</NativeFileAdapterContext.Provider> : tree)
++  return () => root.unmount()
++}
+diff --git a/apps/desktop/vite.native-chat.config.ts b/apps/desktop/vite.native-chat.config.ts
+new file mode 100644
+index 0000000000..7b747a9ed8
+--- /dev/null
++++ b/apps/desktop/vite.native-chat.config.ts
+@@ -0,0 +1,29 @@
++import { readdir, writeFile } from "node:fs/promises"
++import { join } from "node:path"
++import { defineConfig, mergeConfig } from 'vite'
++import desktopConfig from './vite.config'
++import { fileURLToPath } from 'node:url'
++import type { Plugin } from 'vite'
++
++function nativeManifest(): Plugin {
++  return {
++    name: 'native-chat-manifest',
++    async writeBundle(options, bundle) {
++      const entry = Object.values(bundle).find(item => item.type === 'chunk' && item.isEntry)
++      if (!entry || !options.dir) throw new Error('Missing native chat output')
++      const css = (await readdir(options.dir)).filter(name => name.endsWith('.css'))
++      if (!css.length) throw new Error('Missing native chat CSS')
++      await writeFile(join(options.dir, 'manifest.json'), JSON.stringify({ entry: entry.fileName, css }))
++    }
++  }
++}
++export default defineConfig(async env => {
++  const base = await (typeof desktopConfig === 'function' ? desktopConfig(env) : desktopConfig)
++  return mergeConfig(base, {
++    base: '/native-chat-assets/',
++    plugins: [nativeManifest()],
++    define: { 'process.env.NODE_ENV': JSON.stringify('production') },
++    build: { outDir: 'dist-native-chat', emptyOutDir: true, manifest: false,
++      lib: { entry: fileURLToPath(new URL('./src/native-chat/index.tsx', import.meta.url)), formats: ['es'], fileName: 'native-chat' } }
++  })
++})
+-- 
+2.53.0
+
