@@ -10,15 +10,14 @@ import {
   resolveExchangePath,
 } from '@/lib/exchange';
 import { createDirZipStream, zipDownloadName } from '@/lib/files/zipDir';
+import {
+  contentDisposition,
+  dispositionFor,
+} from '@/lib/files/previewTypes';
 import { parseRangeHeader } from '@/lib/readLaterAudio';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
-
-function contentDisposition(filename) {
-  const fallback = filename.replace(/[^\w. -]/g, '_');
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
-}
 
 function fileStream(fullPath, range) {
   return createReadStream(
@@ -103,7 +102,7 @@ export async function GET(request) {
         'Content-Length': String(range.end - range.start + 1),
         'Content-Range': `bytes ${range.start}-${range.end}/${stats.size}`,
         'Accept-Ranges': 'bytes',
-        'Content-Disposition': contentDisposition(filename),
+        'Content-Disposition': dispositionFor(searchParams, filename),
         'Cache-Control': 'no-store',
       },
     });
@@ -113,7 +112,7 @@ export async function GET(request) {
     headers: {
       'Content-Type': contentType,
       'Content-Length': String(stats.size),
-      'Content-Disposition': contentDisposition(filename),
+      'Content-Disposition': dispositionFor(searchParams, filename),
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store',
     },

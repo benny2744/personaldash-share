@@ -9,6 +9,7 @@ import VaultBrowser from '@/components/files/VaultBrowser';
 import VaultSearchBrowser from '@/components/files/VaultSearchBrowser';
 import NotePreviewDrawer from '@/components/files/NotePreviewDrawer';
 import HermesPlanPreviewDrawer from '@/components/files/HermesPlanPreviewDrawer';
+import { isMarkdownPath } from '@/lib/hermes/filePreview';
 import { createNativeFileAdapters, nativeFilesConfig } from '@/lib/hermes/nativeFileLinks';
 
 const TAB_VALUES = new Set(['exchange', 'browse', 'search']);
@@ -124,9 +125,19 @@ export default function FilesClient({ labMode = false, hostRoots = {} }) {
         </div>
       </Tabs>
 
-      {previewPath && (
-        <NotePreviewDrawer filepath={previewPath} onClose={closePreview} />
-      )}
+      {previewPath &&
+        (isMarkdownPath(previewPath) ? (
+          <NotePreviewDrawer filepath={previewPath} onClose={closePreview} />
+        ) : (
+          // Chat links previewable non-note vault files (PDF, images, text,
+          // media) here; the generic drawer serves them from the vault.
+          <FilePreviewDrawer
+            file={{ path: previewPath, name: previewPath.split('/').pop() }}
+            downloadBase="/api/vault/download"
+            subtitlePrefix="vault/"
+            onClose={closePreview}
+          />
+        ))}
       {exchangePath && (
         <FilePreviewDrawer
           file={{ path: exchangePath, name: exchangePath.split('/').pop() }}

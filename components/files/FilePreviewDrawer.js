@@ -132,6 +132,9 @@ export default function FilePreviewDrawer({
 
   const markdown = isMarkdownPath(file.name) || state.mime === 'text/markdown';
   const directUrl = `${downloadBase}?path=${encodeURIComponent(file.path)}`;
+  // Inline disposition lets the PDF iframe render in Chrome; an attachment
+  // response in a frame forces a download there (Edge tolerates it).
+  const embedUrl = `${directUrl}&disposition=inline`;
   const isPdf = isPdfPath(file.name);
   const isAudio = isAudioPath(file.name);
   const isVideo = isVideoPath(file.name);
@@ -141,7 +144,7 @@ export default function FilePreviewDrawer({
     if (isPdf) {
       mediaContent = (
         <iframe
-          src={directUrl}
+          src={embedUrl}
           title={file.name}
           className="h-[68vh] min-h-[20rem] w-full rounded-lg border border-[color:color-mix(in_srgb,var(--outline)_30%,transparent)] bg-white"
         />

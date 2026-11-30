@@ -5,6 +5,10 @@ import { Readable } from 'node:stream';
 import { NextResponse } from 'next/server';
 import { resolveVaultPath, webVaultPath } from '@/lib/vault';
 import { createDirZipStream, zipDownloadName } from '@/lib/files/zipDir';
+import {
+  contentDisposition,
+  dispositionFor,
+} from '@/lib/files/previewTypes';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -33,11 +37,6 @@ const CONTENT_TYPES = {
   '.pptx':
     'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
-
-function contentDisposition(filename) {
-  const fallback = filename.replace(/[^\w. -]/g, '_');
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
-}
 
 /**
  * GET /api/vault/download?path=…
@@ -118,7 +117,7 @@ export async function GET(request) {
     headers: {
       'Content-Type': contentType,
       'Content-Length': String(stats.size),
-      'Content-Disposition': contentDisposition(filename),
+      'Content-Disposition': dispositionFor(searchParams, filename),
       'Cache-Control': 'no-store',
     },
   });
