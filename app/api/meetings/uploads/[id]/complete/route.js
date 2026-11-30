@@ -1,3 +1,4 @@
+import { queueCompletedUpload } from '@/lib/meetingPipeline/uploadRecovery';
 import { enqueueMeetingJob } from '@/lib/meetingPipeline/job';
 import {
   completeMultipartUpload,
@@ -8,25 +9,17 @@ import {
 import {
   findMeetingJob,
   listMeetingUploads,
-  updateMeetingJob,
+  transitionMeetingJob,
   updateMeetingUpload,
 } from '@/lib/meetingPipeline/jobsDb';
 import {
-  UPLOAD_KIND_AUDIO,
-  UPLOAD_KIND_SUPPLEMENTARY,
+  meetingFilesFromUploads,
   expectedPartCount,
   jsonError,
 } from '@/lib/meetingPipeline/uploadHelpers';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
-
-const TERMINAL_STATUSES = new Set([
-  'queued',
-  'processing',
-  'cancelled',
-  'failed',
-]);
 
 function serializeJob(job) {
   return {
@@ -119,7 +112,7 @@ export async function POST(request, { params }) {
   if (!job) return jsonError('Job not found', 404);
 
   // Terminal idempotency: never re-enqueue a job that already moved on.
-  if (TERMINAL_STATUSES.has(job.status)) {
+  if (job.status !== 'uploading') {
     return Response.json(serializeJob(job), { status: 200 });
   }
 
@@ -131,10 +124,14 @@ export async function POST(request, { params }) {
   // Move the job to completing. Child statuses change individually: single-PUT
   // uploads stay `uploaded`; only multipart uploads in `uploading` transit
   // through `completing` → `uploaded`.
-  await updateMeetingJob(jobId, { status: 'completing', step: 'completing' });
+  const claimed = await transitionMeetingJob(jobId, ['uploading'], {
+    status: 'completing', step: 'completing',
+  });
+  if (!claimed) return Response.json(serializeJob(await findMeetingJob(jobId)));
 
   try {
     for (const upload of uploads) {
+      if (upload.status === 'uploaded') continue;
       if (upload.mode === 'multipart') {
         await updateMeetingUpload(upload.id, {
           status: 'completing',
@@ -157,36 +154,12 @@ export async function POST(request, { params }) {
     }
 
     // Build the JSON arrays the existing ASR pipeline reads.
-    const refreshed = await listMeetingUploads(jobId);
-    const audioFiles = refreshed
-      .filter((u) => u.kind === UPLOAD_KIND_AUDIO)
-      .sort((a, b) => a.fileIndex - b.fileIndex)
-      .map((u) => ({
-        key: u.s3Key,
-        name: u.originalName,
-        size: u.expectedSize,
-        type: u.contentType,
-        index: u.fileIndex,
-      }));
-    const supplementaryFiles = refreshed
-      .filter((u) => u.kind === UPLOAD_KIND_SUPPLEMENTARY)
-      .sort((a, b) => a.fileIndex - b.fileIndex)
-      .map((u) => ({
-        key: u.s3Key,
-        name: u.originalName,
-        size: u.expectedSize,
-        type: u.contentType,
-        index: u.fileIndex,
-      }));
+    const { audioFiles, supplementaryFiles } = meetingFilesFromUploads(uploads);
 
-    const updated = await updateMeetingJob(jobId, {
-      audioFiles,
-      supplementaryFiles,
-      status: 'queued',
-      step: 'queued',
-    });
-
-    enqueueMeetingJob();
+    const queued = await queueCompletedUpload(jobId, { audioFiles, supplementaryFiles },
+      { step: 'completing' }, enqueueMeetingJob);
+    const updated = await findMeetingJob(jobId);
+    if (!queued) return Response.json(serializeJob(updated));
 
     console.log('[meeting-upload] submission completed', {
       jobId,
@@ -200,12 +173,13 @@ export async function POST(request, { params }) {
       jobId,
       error: error.message,
     });
-    await updateMeetingJob(jobId, {
+    const failed = await transitionMeetingJob(jobId, ['completing'], {
       status: 'failed',
       step: 'failed',
       error: `Completion failed: ${error.message}`,
       finishedAt: new Date(),
-    });
+    }, { step: 'completing' });
+    if (!failed) return Response.json(serializeJob(await findMeetingJob(jobId)));
     return jsonError(`Completion failed: ${error.message}`, 500);
   }
 }

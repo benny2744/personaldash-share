@@ -34,6 +34,10 @@ services:
       - NODE_ENV=production
       - TZ=${TZ:-Asia/Shanghai}
       - PRISMA_CLIENT_ENGINE_TYPE=library
+      # Use the metadata model with the adopter's configured meeting types.
+      # Set the engine to jev and supply TYPESAFE in .env to send up to 3,000
+      # transcript characters to TypeSafe for school meeting classification.
+      - MEETING_SUBTYPE_ENGINE=${MEETING_SUBTYPE_ENGINE:-llm}
       - VAULT_PATH=/vault
       - EXCHANGE_PATH=/exchange
       - DWS_PATH=/usr/local/bin/dws

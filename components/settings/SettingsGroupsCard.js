@@ -226,12 +226,12 @@ export default function SettingsGroupsCard() {
             onChange={(event) =>
               updateRow(row.key, { value: event.target.value })
             }
-            className="w-72"
+            className="w-72 min-w-0 max-w-full"
           />
         );
       case 'secret':
         return (
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full items-center gap-2">
             <Input
               type="password"
               value={value ?? ''}
@@ -241,9 +241,9 @@ export default function SettingsGroupsCard() {
               onChange={(event) =>
                 updateRow(row.key, { value: event.target.value })
               }
-              className="w-72"
+              className="w-72 min-w-0 max-w-full"
             />
-            {row.isSet ? <Badge variant="status-done">set</Badge> : null}
+            {row.isSet ? <Badge variant="status-done" className="shrink-0">set</Badge> : null}
           </div>
         );
       case 'textarea':
@@ -266,7 +266,7 @@ export default function SettingsGroupsCard() {
             onChange={(event) =>
               updateRow(row.key, { value: event.target.value })
             }
-            className="w-72"
+            className="w-72 min-w-0 max-w-full"
           />
         );
     }
@@ -296,7 +296,7 @@ export default function SettingsGroupsCard() {
                   key={row.key}
                   className="flex flex-col gap-1.5 border-b border-[var(--border-subtle)] pb-3 last:border-b-0 last:pb-0"
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-medium text-[var(--text-primary)]">
                       {row.label}
                     </span>
@@ -309,7 +309,7 @@ export default function SettingsGroupsCard() {
                         unsaved
                       </Badge>
                     ) : null}
-                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                    <span className="min-w-0 [overflow-wrap:anywhere] font-mono text-[10px] text-[var(--text-muted)]">
                       {row.key}
                     </span>
                   </div>

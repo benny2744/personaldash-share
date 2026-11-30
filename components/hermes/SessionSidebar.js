@@ -7,9 +7,12 @@ import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Badge } from '@/components/ui/badge';
 import ProfilePicker from './ProfilePicker';
+import StatusIndicator from './StatusIndicator';
 import { orderSessionsByPin } from '@/lib/hermes/sessionOrder';
 import { epochToMs } from '@/lib/hermes/time';
 import { cn } from '@/lib/utils';
+import { displaySessionId, sessionTaskStatus } from '@/lib/hermes/taskStatusProjection';
+import { mergeNativeActivity, nativeActivityStatus } from '@/lib/hermes/nativeActivity';
 
 function sessionTitle(session) {
   return (
@@ -42,6 +45,10 @@ export default function SessionSidebar({
   loading,
   error,
   activeId,
+  activeLiveId,
+  currentStatus,
+  nativeActivity,
+  taskStatus,
   query,
   onQueryChange,
   onSearch,
@@ -64,6 +71,12 @@ export default function SessionSidebar({
     () => (searching ? sessions : orderSessionsByPin(sessions, pinnedIds)),
     [searching, sessions, pinnedIds],
   );
+  const taskOwner = (task) => task.historical ? task.session_id : displaySessionId(taskStatus, task.session_id);
+  const activeTaskSessions = new Set((taskStatus?.tasks || [])
+    .filter((task) => ['running', 'queued', 'unknown'].includes(task.state)).map(taskOwner));
+  const recentTaskSessions = [...new Set((taskStatus?.tasks || []).map(taskOwner))]
+    .filter((id) => !activeTaskSessions.has(id)).slice(0, 10);
+  const trackedSessionIds = [...activeTaskSessions, ...recentTaskSessions];
   return (
     <aside
       style={style}
@@ -109,6 +122,24 @@ export default function SessionSidebar({
         </Button>
       </div>
       <ScrollArea className="flex-1">
+        {taskStatus && taskStatus.status !== 'fresh' && !trackedSessionIds.length ? <div className="p-3 text-xs text-[var(--text-muted)]">Task status: {taskStatus.status} · incomplete coverage</div> : null}
+        {trackedSessionIds.length ? (
+          <details className="border-b border-[var(--border)] text-xs text-[var(--text-muted)]">
+            <summary className="cursor-pointer px-3 py-2">
+              Tracked activity ({trackedSessionIds.length}) · {taskStatus.status}
+            </summary>
+            <div className="max-h-64 overflow-y-auto px-3 pb-3">
+              {taskStatus.coverage ? 'Local tracked scope · certification is per session' : 'Incomplete coverage; these are last-known task records, not a list of confirmed running jobs.'}
+              {taskStatus.truncated ? <div>Showing a limited task inventory</div> : null}
+              {trackedSessionIds.map((id) => (
+                <div key={id} className="block w-full py-1 text-left">
+                  <span className="block truncate">{id}</span>
+                  <StatusIndicator status={sessionTaskStatus(taskStatus, id)} />
+                </div>
+              ))}
+            </div>
+          </details>
+        ) : null}
         <ul className="space-y-1 p-2">
           {loading ? (
             <li className="px-3 py-2 text-xs text-[var(--text-muted)]">
@@ -142,8 +173,9 @@ export default function SessionSidebar({
                     className="min-w-0 flex-1 text-left"
                     onClick={() => onSelect?.(id)}
                   >
-                    <div className="line-clamp-2 break-words text-sm font-medium leading-snug">
-                      {sessionTitle(session)}
+                    <div className="flex min-w-0 items-start gap-2">
+                      <span className="mt-1.5 shrink-0"><StatusIndicator compact status={mergeNativeActivity(active ? currentStatus : null, nativeActivityStatus(nativeActivity?.[id] || (active && nativeActivity?.[activeLiveId])))} /></span>
+                      <span className="line-clamp-2 min-w-0 break-words text-sm font-medium leading-snug">{sessionTitle(session)}</span>
                     </div>
                     <div className="mt-1 flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
                       <span>{formatWhen(session.last_active || session.started_at)}</span>

@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { scrollWithinOverflowParent } from '@/lib/hermes/scrollWithin';
 import { cn } from '@/lib/utils';
 
 /**
@@ -18,6 +19,7 @@ import { cn } from '@/lib/utils';
 export default function ModelPicker({
   models,
   currentModel,
+  currentProvider,
   currentTier,
   pendingModel,
   loading,
@@ -46,12 +48,15 @@ export default function ModelPicker({
 
   // Tier rows share a model id across tiers, so disambiguate by tier label.
   const selectedId = pendingModel?.id || currentModel;
-  const selectedTier = pendingModel?.label || currentTier;
+  const selectedProvider = pendingModel?.provider || currentProvider;
+  const selectedTier = pendingModel?.tier || currentTier;
   const isSelected = (model) =>
     model.id === selectedId &&
+    (!selectedProvider || model.provider === selectedProvider) &&
     (selectedTier ? (model.tier || model.label) === selectedTier : true);
 
   const displayed =
+    pendingModel?.label ||
     selectedTier ||
     selectedId ||
     (loading ? 'Loading…' : 'default');
@@ -62,7 +67,7 @@ export default function ModelPicker({
     const index = flat.findIndex((m) => isSelected(m));
     setActiveIndex(index >= 0 ? index : 0);
     // Focus the list so key events are captured without a mouse.
-    requestAnimationFrame(() => listRef.current?.focus());
+    requestAnimationFrame(() => listRef.current?.focus({ preventScroll: true }));
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -80,29 +85,35 @@ export default function ModelPicker({
 
   function close() {
     setOpen(false);
-    triggerRef.current?.focus();
+    triggerRef.current?.focus({ preventScroll: true });
   }
 
-  // Measure the trigger so the popover stays inside the viewport on narrow
-  // screens (a left-anchored 280px panel would overflow at ~375px).
-  function toggleOpen() {
-    if (open) {
-      setOpen(false);
-      return;
-    }
-    const rect = triggerRef.current?.getBoundingClientRect();
-    if (rect) {
+  // Re-anchor when a mobile keyboard closes or the composer changes size.
+  useLayoutEffect(() => {
+    const trigger = triggerRef.current;
+    if (!open || !trigger) return;
+    function positionPopover() {
+      const rect = trigger.getBoundingClientRect();
       const width = Math.min(280, window.innerWidth - 16);
       const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-      const bottom = Math.max(8, window.innerHeight - rect.top + 8);
-      setPopoverStyle({ left, bottom, width });
+      const bottom = window.innerHeight - rect.top + 4;
+      const maxHeight = Math.max(0, Math.min(rect.top - 12, window.innerHeight * 0.6, 360));
+      setPopoverStyle({ left, bottom, width, maxHeight });
     }
-    setOpen(true);
-  }
+    const observer = new ResizeObserver(positionPopover);
+    observer.observe(trigger.closest('[data-layout="chat-composer"]') || trigger);
+    observer.observe(trigger.closest('[data-layout="chat-frame"]') || document.body);
+    window.addEventListener('resize', positionPopover);
+    positionPopover();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', positionPopover);
+    };
+  }, [open]);
 
   function choose(index) {
     const model = flat[index];
-    if (!model) return;
+    if (!model || busy || disabled) return;
     onSelect?.(model);
     close();
   }
@@ -133,32 +144,32 @@ export default function ModelPicker({
 
   useEffect(() => {
     if (!open) return;
-    listRef.current
-      ?.querySelector(`[data-index="${activeIndex}"]`)
-      ?.scrollIntoView({ block: 'nearest' });
+    scrollWithinOverflowParent(
+      listRef.current?.querySelector(`[data-index="${activeIndex}"]`),
+    );
   }, [activeIndex, open]);
 
   let runningIndex = -1;
 
   return (
-    <div className="relative shrink-0" data-model-picker>
+    <div className="relative min-w-0" data-model-picker>
       <Button
         ref={triggerRef}
         type="button"
         size="sm"
         variant="ghost"
-        className="max-w-[10rem] gap-1 border border-[color:color-mix(in_srgb,var(--outline)_18%,transparent)] font-normal text-[var(--text-secondary)]"
-        disabled={disabled}
+        className="h-9 w-full max-w-40 gap-1 border border-[color:color-mix(in_srgb,var(--outline)_18%,transparent)] px-2 font-normal text-[var(--text-secondary)]"
+        disabled={disabled || busy}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         title="Choose model"
-        onClick={toggleOpen}
+        onClick={() => setOpen((value) => !value)}
       >
         {busy ? (
-          <Loader2 size={14} className="animate-spin" />
+          <Loader2 size={14} className="shrink-0 animate-spin" />
         ) : (
-          <ChevronDown size={14} />
+          <ChevronDown size={14} className="shrink-0" />
         )}
         <span className="truncate">{displayed}</span>
       </Button>
@@ -172,7 +183,7 @@ export default function ModelPicker({
           aria-label="Models"
           style={popoverStyle || undefined}
           onKeyDown={onListKeyDown}
-          className="fixed z-50 max-h-[min(60vh,360px)] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface-card)] p-1 text-sm shadow-xl outline-none"
+          className="fixed z-50 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface-card)] p-1 text-sm shadow-xl outline-none"
         >
           {flat.length === 0 ? (
             <div className="px-3 py-2 text-xs text-[var(--text-muted)]">
@@ -187,7 +198,7 @@ export default function ModelPicker({
               {group.models.map((model) => {
                 runningIndex += 1;
                 const index = runningIndex;
-                const selected = isSelected(model);
+                const selected = isSelected(flat[index]);
                 return (
                   <button
                     key={`${group.slug}:${model.tier || model.id}`}

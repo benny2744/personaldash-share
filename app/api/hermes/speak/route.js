@@ -41,7 +41,8 @@ export async function POST(request) {
   }
 
   try {
-    const response = await voiceServiceFetch('/v1/speak', {
+    const reportFinding = body?.reportFinding === true;
+    const response = await voiceServiceFetch(reportFinding ? '/v1/report-finding-speech' : '/v1/speak', {
       body: { text: prepared.text },
     });
     if (!response.ok) {
@@ -66,8 +67,8 @@ export async function POST(request) {
         'Content-Type': 'audio/wav',
         'Content-Length': String(buffer.byteLength),
         'X-Hermes-TTS-Provider': 'qwen',
-        'X-Hermes-TTS-Model': config.ttsModel,
-        'X-Hermes-TTS-Voice': config.ttsVoice,
+        'X-Hermes-TTS-Model': reportFinding ? 'qwen3-tts-flash' : config.ttsModel,
+        'X-Hermes-TTS-Voice': reportFinding ? 'Cherry' : config.ttsVoice,
       },
     });
   } catch (error) {

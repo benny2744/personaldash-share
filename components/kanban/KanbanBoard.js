@@ -10,7 +10,7 @@ import { Select } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { TASK_BOARD_STATUSES } from '@/lib/domain';
+import { TASK_BOARD_STATUSES, TASK_BOARD_URL } from '@/lib/domain';
 import { normalizeStatus } from '@/lib/taskStats';
 import { fetchJson } from '@/lib/fetcher';
 
@@ -58,7 +58,7 @@ function readBoardFilters() {
 }
 
 export default function KanbanBoard() {
-  const { data: tasks, error, mutate } = useSWR('/api/tasks', fetchJson);
+  const { data: tasks, error, mutate } = useSWR(TASK_BOARD_URL, fetchJson);
   const [search, setSearch] = useState('');
   const [context, setContext] = useState('all');
   const [project, setProject] = useState('all');
@@ -72,7 +72,7 @@ export default function KanbanBoard() {
   const [sortBy, setSortBy] = useState('priority');
   const [urlReady, setUrlReady] = useState(false);
   const [drawerTask, setDrawerTask] = useState(null);
-  const [activeMobileStatus, setActiveMobileStatus] = useState('proposed');
+  const [activeMobileStatus, setActiveMobileStatus] = useState('todo');
   const [archivePending, setArchivePending] = useState(false);
 
   useEffect(() => {

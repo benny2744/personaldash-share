@@ -4,6 +4,40 @@ datasource db {
   provider = "postgresql"
 }
 
+model HermesStatusSource {
+  sourceId String @map("source_id")
+  profile String
+  epoch String @default("")
+  appliedCursor BigInt @default(0) @map("applied_cursor")
+  collectorHeartbeat DateTime? @map("collector_heartbeat") @db.Timestamptz
+  producerHealth String @default("unknown") @map("producer_health")
+  coverage Boolean @default(false)
+  retiredEpochs String[] @default([]) @map("retired_epochs")
+  gaps String[] @default([])
+  aliases Json @default("[]")
+  certificate Json @default("{}")
+  @@id([sourceId, profile])
+  @@map("hermes_status_source")
+}
+
+model HermesTaskStatus {
+  sourceId String @map("source_id")
+  profile String
+  kind String
+  taskId String @map("task_id")
+  sessionId String @map("session_id")
+  parentId String @map("parent_id")
+  state String
+  outcome String
+  delivery String
+  epoch String
+  revision BigInt
+  observedAt DateTime @map("observed_at") @db.Timestamptz
+  @@id([sourceId, profile, epoch, kind, taskId])
+  @@index([sourceId, profile, sessionId], map: "hermes_task_status_session")
+  @@map("hermes_task_status")
+}
+
 generator client {
   provider        = "prisma-client-js"
   engineType      = "library"
@@ -112,7 +146,7 @@ model Idea {
   effort       String?
   project      String?
   ideaCreated  DateTime? @map("idea_created")
-  reviewedAt   DateTime? @map("reviewed_at")
+  reviewedAt   DateTime? @map("reviewed_at") @db.Timestamptz(6)
   notesSummary String?   @map("notes_summary")
   tags         String[]  @default([])
 
@@ -480,7 +514,20 @@ model PushSubscription {
   keys      Json
   createdAt DateTime @default(now()) @map("created_at")
 
+  reminders TaskReminderReceipt[]
+
   @@map("push_subscriptions")
+}
+
+model TaskReminderReceipt {
+  subscriptionId String @map("subscription_id")
+  subscription PushSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  key String
+  expiresAt DateTime @map("expires_at")
+
+  @@id([subscriptionId, key])
+  @@index([expiresAt])
+  @@map("task_reminder_receipts")
 }
 
 // ─── CalDavSource: Discovered CalDAV calendar collections (read-only cache) ───
@@ -645,7 +692,7 @@ model AttentionItem {
   createdRunId  String    @map("created_run_id")
   lastRunId     String    @map("last_run_id")
   taskNotePath  String?   @map("task_note_path")
-  pushedAt      DateTime? @map("pushed_at")
+  pushedAt      DateTime? @map("pushed_at") @db.Timestamptz(6)
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
   resolvedAt    DateTime? @map("resolved_at")
@@ -657,6 +704,7 @@ model AttentionItem {
 
   @@index([status])
   @@index([type, status])
+  @@index([tier, status], map: "attention_items_tier_status_idx")
   @@index([fingerprint, status])
   @@index([snoozedUntil])
   @@index([resolvedAt])
@@ -709,7 +757,7 @@ model DingTalkStudentEvent {
   summarizedAt    DateTime? @map("summarized_at")
   createdRunId    String?   @map("created_run_id")
 
-  @@unique([openMessageId, studentId])
+  @@unique([openMessageId, studentId], map: "dingtalk_student_events_openMessageId_studentId_key")
   @@index([studentId, summarizedAt])
   @@index([createdAt])
   @@map("dingtalk_student_events")
@@ -773,7 +821,7 @@ model TerminalHost {
   sshUser          String   @map("ssh_user")
   credentialRef    String   @default("default") @map("credential_ref")
   hostKeySha256    String?  @map("host_key_sha256")
-  allowedIdentities String[] @map("allowed_identities")
+  allowedIdentities String[] @default([]) @map("allowed_identities")
   enabled          Boolean  @default(true)
   createdAt        DateTime @default(now()) @map("created_at")
   updatedAt        DateTime @updatedAt @map("updated_at")

@@ -10,17 +10,27 @@ import {
 } from 'react';
 import { createHermesRuntime } from '@/lib/agents/hermesRuntime';
 import { chatReducer, createInitialChatState } from '@/lib/hermes/chatReducer';
+import { sessionReadinessReducer } from '@/lib/hermes/sessionReadiness';
+import { runExtensionCommand } from '@/lib/hermes/extensionCommands';
+import { parseChatInput, selectRunStatus } from '@/lib/hermes/commandStatus';
+import { createCommandCatalogCache } from '@/lib/hermes/commandCatalogCache';
+import { submitTurn } from '@/lib/hermes/submitTurn';
+import { busyPendingForView, releaseBusyPending, runBusyInput } from '@/lib/hermes/busyInput';
+import { consumeOriginDraft, supersededSubmissionError } from '@/lib/hermes/submissionOwnership';
 import { prepareAttachments } from '@/lib/hermes/attachments';
-import { reconcileTranscript } from '@/lib/hermes/transcriptSync';
+import { flushCompletedTranscript, reconcileTranscript } from '@/lib/hermes/transcriptSync';
+import { canonicalCommitMatches, canonicalRefreshEligible, createIdleCanonicalRefresh } from '@/lib/hermes/idleCanonicalRefresh';
+import { fetchCanonicalRestSnapshot, findCanonicalVoiceReply, voiceTurnOwnership } from '@/lib/hermes/canonicalRefresh';
+import { createSessionTransitions } from '@/lib/hermes/sessionTransitions';
 import { resolveResumeTarget } from '@/lib/hermes/resumeTarget';
 import {
-  createOverrideCandidates,
-  isCreateOverrideRejection,
-  mirrorRefusedSwitch,
-  modelSwitchValue,
+  createSessionWithModel,
+  findModelSelection,
 } from '@/lib/hermes/modelSwitch';
 import {
   loadDraft,
+  loadDraftStrict,
+  clearDraftStrict,
   loadPanelState,
   saveDraft,
   savePanelState,
@@ -32,6 +42,7 @@ import { useHermesConnection } from './useHermesConnection';
 import { useHermesSessions } from './useHermesSessions';
 import { useHermesProfiles } from './useHermesProfiles';
 import { useHermesModels } from './useHermesModels';
+import { useNativeActivity } from './useNativeActivity';
 
 /**
  * Facade for the Hermes chat workspace: owns the centralized chat reducer and
@@ -44,9 +55,24 @@ export function useHermesChat() {
   const [state, dispatch] = useReducer(
     chatReducer,
     undefined,
-    createInitialChatState,
+    () => ({ ...createInitialChatState(), taskStatusProfile: loadPanelState().hermesProfile || '' }),
   );
   const [draft, setDraft] = useState('');
+  const draftRevisionRef = useRef(0);
+  const [commandNotice, setCommandNotice] = useState('');
+  const sendLockRef = useRef(false);
+  const busyCanonicalScopeRef = useRef(null);
+  const canonicalRefreshDriverRef = useRef(null);
+  const pendingCanonicalCommitRef = useRef(null);
+  const canonicalAliveRef = useRef(false);
+  const canonicalEpochRef = useRef(0);
+  const [canonicalRefreshSignal, setCanonicalRefreshSignal] = useState(0);
+  const [busyPending, setBusyPending] = useState(null);
+  const catalogCacheRef = useRef(null);
+  if (!catalogCacheRef.current) catalogCacheRef.current = createCommandCatalogCache();
+  const [catalogResult, setCatalogResult] = useState(null);
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  const modelsApiRef = useRef(null);
 
   // Profile selects a runtime instance (one runtime = one Hermes profile). The
   // map caches an instance per profile; only the active one is ever connected,
@@ -60,21 +86,6 @@ export function useHermesChat() {
     pendingModelRef.current = pendingModel;
   }, [pendingModel]);
 
-  // Whether a turn has completed on the current session since it was bound.
-  // The gateway's config.set model path (fast switch) is only reliable after
-  // the session's agent has survived a turn — before that it resolves but is
-  // silently dropped by the later agent build (useHermesModels routes around
-  // this with the slower slash path; see lib/hermes/modelSwitch.js).
-  const [turnRanSinceBind, setTurnRanSinceBind] = useState(false);
-  const wasRunningRef = useRef(false);
-  useEffect(() => {
-    if (wasRunningRef.current && !state.running) setTurnRanSinceBind(true);
-    wasRunningRef.current = state.running;
-  }, [state.running]);
-  const resetTurnRanSinceBind = useCallback(() => {
-    wasRunningRef.current = false;
-    setTurnRanSinceBind(false);
-  }, []);
   const runtimesRef = useRef(new Map());
   const getRuntime = useCallback((profile) => {
     const key = profile || '';
@@ -87,6 +98,17 @@ export function useHermesChat() {
     [getRuntime, profileName],
   );
   const profile = runtime.descriptor.profile || '';
+  const liveAliasesRef = useRef({});
+  if (state.liveSessionId && state.storedSessionId && state.liveSessionId !== state.storedSessionId) {
+    liveAliasesRef.current[state.liveSessionId] = state.storedSessionId;
+  }
+  const nativeActivity = useNativeActivity(runtime, state.connectionState, {
+    liveSessionId: state.liveSessionId,
+    storedSessionId: state.storedSessionId,
+    aliases: liveAliasesRef.current,
+  });
+  const busyViewRef = useRef({ runtime, profile });
+  busyViewRef.current = { runtime, profile };
 
   const stateRef = useRef(state);
   const resumeSessionRef = useRef(null);
@@ -95,6 +117,7 @@ export function useHermesChat() {
   // sendLiveTurn refuse to run, and the composer is disabled, so a typed
   // message can never land in the session being left.
   const switchingRef = useRef(false);
+  const [switchOwner, dispatchReadiness] = useReducer(sessionReadinessReducer, null);
   // Default model for sessions created without an explicit picker choice: the
   // fast tier (resolved in useHermesModels below). Ref because createSession
   // is defined before that hook runs; synced via effect.
@@ -110,7 +133,11 @@ export function useHermesChat() {
   // Generation boundary for profile switches: every async continuation
   // captures the current profile generation and abandons work if it changed.
   const profileGenRef = useRef(0);
-  const pendingResumeGenRef = useRef(null);
+  const [sessionTransitions] = useState(() => createSessionTransitions({
+    sessionGenRef, switchingRef, dispatch, dispatchReadiness,
+    getState: () => stateRef.current,
+    restoreDraft: (key) => setDraft(loadDraft(key)),
+  }));
   const transcriptWriteTimer = useRef(null);
   const cacheStoreRef = useRef(null);
 
@@ -122,6 +149,56 @@ export function useHermesChat() {
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
+  // Re-seed the child registry whenever this client (re)attaches to a live
+  // session: reconnects that missed `subagent.*` frames would otherwise keep
+  // showing ghosts until the next explicit switch.
+  useEffect(() => {
+    if (state.connectionState !== 'open' || !state.liveSessionId || state.switching) return undefined;
+    let active = true;
+    const baseline = stateRef.current.delegations || [];
+    const liveSessionId = state.liveSessionId;
+    const generation = sessionGenRef.current;
+    runtime.activity.list(liveSessionId)
+      .then((result) => {
+        if (active && generation === sessionGenRef.current && Array.isArray(result?.subagents)) {
+          dispatch({ type: 'delegations.hydrate', payload: { liveSessionId, baseline, subagents: result.subagents } });
+        }
+      })
+      .catch(() => { /* no transport-attached record — events + roster still cover */ });
+    return () => { active = false; };
+  }, [runtime, profile, state.connectionState, state.liveSessionId, state.switching]);
+
+  const getCanonicalView = useCallback(() => {
+    const current = stateRef.current;
+    return { ...busyViewRef.current, profileGen: profileGenRef.current,
+      sessionGen: sessionGenRef.current, liveSessionId: current.liveSessionId,
+      storedSessionId: current.storedSessionId, switching: switchingRef.current,
+      blocked: !canonicalAliveRef.current || sendLockRef.current || modelsApiRef.current?.switching !== false,
+      state: current };
+  }, []);
+  if (!canonicalRefreshDriverRef.current) {
+    canonicalRefreshDriverRef.current = createIdleCanonicalRefresh({
+      getView: getCanonicalView, getMarker: () => busyCanonicalScopeRef.current,
+      onReady: (metadata) => {
+        if (!canonicalAliveRef.current) return;
+        pendingCanonicalCommitRef.current = metadata;
+        dispatch(metadata.action);
+      },
+      onDeferred: () => {
+        if (canonicalAliveRef.current) setCommandNotice('Reopen the chat and check its history before sending again.');
+      },
+    });
+  }
+  useEffect(() => {
+    canonicalAliveRef.current = true;
+    canonicalRefreshDriverRef.current.activate();
+    return () => {
+      canonicalAliveRef.current = false;
+      canonicalEpochRef.current += 1;
+      canonicalRefreshDriverRef.current.dispose();
+    };
+  }, []);
 
   const getActiveSessionIds = useCallback(() => {
     const current = stateRef.current;
@@ -135,12 +212,41 @@ export function useHermesChat() {
     getActiveSessionIds,
   });
 
+  useEffect(() => {
+    if (state.connectionState !== 'open') return undefined;
+    let alive = true;
+    const sessionId = state.liveSessionId || '';
+    catalogCacheRef.current.load(runtime, sessionId).then((catalog) => {
+      if (alive) setCatalogResult({ runtime, sessionId, revision: catalogRevision, catalog });
+    });
+    return () => { alive = false; };
+  }, [runtime, state.connectionState, state.liveSessionId, catalogRevision]);
+
+  const commandCatalog = state.connectionState === 'open' && catalogResult?.runtime === runtime &&
+    catalogResult.sessionId === (state.liveSessionId || '') && catalogResult.revision === catalogRevision
+    ? catalogResult.catalog : null;
+
   const handleConnectionState = useCallback((connectionState) => {
+    catalogCacheRef.current.invalidate(runtime);
+    if (connectionState === 'open') {
+      setCatalogRevision((revision) => revision + 1);
+      if (busyViewRef.current.runtime === runtime) setCanonicalRefreshSignal((value) => value + 1);
+    }
     dispatch({ type: 'connection', payload: connectionState });
-  }, []);
+  }, [runtime, setCatalogRevision, setCanonicalRefreshSignal]);
 
   const handleGatewayEvent = useCallback(
     (event) => {
+      modelsApiRef.current?.handleModelEvent(event);
+      if (event?.type === 'skills.changed' || event?.type === 'commands.catalog.changed' || event?.type === 'catalog.changed') {
+        catalogCacheRef.current.invalidate(runtime);
+        setCatalogRevision((revision) => revision + 1);
+      }
+      if (event?.type === 'message.complete' && event.session_id &&
+          event.session_id === stateRef.current.liveSessionId &&
+          busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile) {
+        setCanonicalRefreshSignal((value) => value + 1);
+      }
       dispatch({ type: 'event', payload: event });
       // Write-through: snapshot the transcript when a turn completes
       // (debounced — streaming deltas never hit the cache). Gateway events
@@ -155,31 +261,19 @@ export function useHermesChat() {
       ) {
         if (transcriptWriteTimer.current)
           clearTimeout(transcriptWriteTimer.current);
+        const scope = {
+          runtime, profile, profileGen: profileGenRef.current, sessionGen: sessionGenRef.current,
+          liveSessionId: stateRef.current.liveSessionId, storedSessionId: stateRef.current.storedSessionId,
+        };
         transcriptWriteTimer.current = setTimeout(() => {
           transcriptWriteTimer.current = null;
-          const current = stateRef.current;
-          if (current.storedSessionId && current.messages.length > 0) {
-            // Only canonical REST-origin rows may be persisted; live WS rows
-            // are ephemeral and lack stable DB ids.
-            const canonical = current.messages.filter(
-              (message) => !message.provisional,
-            );
-            if (canonical.length > 0) {
-              writeTranscript(
-                cacheStore(),
-                current.storedSessionId,
-                {
-                  messages: canonical,
-                  title: current.title,
-                },
-                { profile },
-              );
-            }
-          }
+          flushCompletedTranscript(scope, getCanonicalView(), cacheStore).catch(() => {
+            // The transcript cache is best effort. Reopening fetches saved history.
+          });
         }, 2000);
       }
     },
-    [cacheStore, profile],
+    [cacheStore, getCanonicalView, profile, runtime, setCatalogRevision, setCanonicalRefreshSignal],
   );
 
   const getSessionSnapshot = useCallback(
@@ -193,21 +287,11 @@ export function useHermesChat() {
   // After (re)connect: refresh the profile-scoped list, and if a profile switch
   // is pending, reopen that profile's most recent session (or stay in new-chat).
   const refreshSessions = sessionsApi.refreshSessions;
-  const handleConnected = useCallback(async () => {
-    await refreshSessions();
-    const gen = pendingResumeGenRef.current;
-    if (gen == null || gen !== profileGenRef.current) return;
-    pendingResumeGenRef.current = null;
-    try {
-      const list = await runtime.sessions.list({ limit: 50, order: 'recent' });
-      if (profileGenRef.current !== gen) return;
-      const recent = (list.sessions || [])[0];
-      const id = recent?.session_id || recent?.id;
-      if (id) await resumeSessionRef.current?.(id);
-    } catch {
-      // most-recent reopen is best-effort; new-chat state remains
-    }
-  }, [refreshSessions, runtime]);
+  const handleConnected = useCallback(() => sessionTransitions.onConnected(
+    refreshSessions,
+    () => runtime.sessions.list({ limit: 50, order: 'recent' }),
+    (id) => resumeSessionRef.current?.(id),
+  ), [refreshSessions, runtime, sessionTransitions]);
 
   const connection = useHermesConnection({
     runtime,
@@ -231,18 +315,11 @@ export function useHermesChat() {
   } = sessionsApi;
 
   const createSession = useCallback(async () => {
-    // Creation is a generation boundary: invalidate any in-flight resume/create
-    // continuation so a stale session.bound can never land after this bind.
-    const gen = ++sessionGenRef.current;
-    const previousLiveSessionId = stateRef.current.liveSessionId;
-    switchingRef.current = true;
-    dispatch({
-      type: 'session.switching',
-      payload: { previousLiveSessionId },
-    });
+    const transition = sessionTransitions.begin();
+    const draftRevision = draftRevisionRef.current;
     try {
       await ensureConnected();
-      if (gen !== sessionGenRef.current) return null;
+      if (!transition.isCurrent()) return null;
       // Explicit picker choice wins; otherwise the chat default (fast tier).
       // Fresh page → first message can race the catalog/tier load; without a
       // resolved default no post-bind switch runs and the chat silently stays
@@ -256,101 +333,52 @@ export function useHermesChat() {
           Date.now() < deadline
         ) {
           await new Promise((resolve) => setTimeout(resolve, 100));
-          if (gen !== sessionGenRef.current) return null;
+          if (!transition.isCurrent()) return null;
         }
       }
       // Falls back to the Hermes profile default when neither is resolved yet.
       const pending = pendingModelRef.current || defaultModelRef.current;
-      // Preferred path: pass the model+provider straight into session.create —
-      // instant, and the agent builds ON the picked model (no post-bind switch
-      // window at all). The create path validates the pair against its curated
-      // per-provider catalogs, which differ from the picker's credential-pool
-      // groups, so try the model's providers in preference order (openai-codex
-      // ahead of the profile's LiteLLM slot for the OpenAI family) until one
-      // is accepted; only a catalog rejection falls through to the next.
-      const candidates = createOverrideCandidates(pending);
-      let result = null;
-      for (const candidate of candidates) {
-        try {
-          result = await runtime.sessions.create({
-            source: 'workdash',
-            model: candidate.id,
-            provider: candidate.provider,
-          });
-          break;
-        } catch (error) {
-          if (!isCreateOverrideRejection(error)) throw error;
-        }
-      }
-      if (!result) {
-        result = await runtime.sessions.create({ source: 'workdash' });
-      }
-      if (gen !== sessionGenRef.current) return null;
-      resetTurnRanSinceBind();
-      dispatch({
-        type: 'session.bound',
-        payload: {
-          liveSessionId: result.session_id,
-          storedSessionId: result.stored_session_id || result.session_id,
-          title: result.info?.title || 'New chat',
-          model: result.info?.model,
-        },
+      const created = await createSessionWithModel(runtime.sessions, pending, transition.isCurrent);
+      if (!created || !transition.isCurrent()) return null;
+      const { result, createdWithOverride, desiredProvider } = created;
+      transition.bind({
+        liveSessionId: result.session_id,
+        storedSessionId: result.stored_session_id || result.session_id,
+        title: result.info?.title || 'New chat',
+        model: result.info?.model,
+        provider: result.info?.provider,
       });
-      // Fallback path (create-override rejected or no attributed provider):
-      // apply the pick as a session-scoped /model switch after the bind. The
-      // slash mirror accepts pairs the create catalog rejects and the gateway
-      // resolves the true serving provider at inference. Both serving paths
-      // for the fast default are honest — `openai-codex` (ChatGPT Codex
-      // backend) and `alibaba` (credential slot repurposed to the local
-      // LiteLLM gateway, which routes luna to OpenAI) both serve gpt-6-luna
-      // as gpt-6-luna (verified via session_model_usage 10-21) — so
-      // attribution drift between them is harmless. A non-empty warning means
-      // the live mirror did NOT apply (busy session) — surfaced, not swallowed.
-      if (pending?.id && result.info?.model !== pending.id) {
-        try {
-          // Preferred provider first — NOT whichever attribution happened to
-          // be current: the slash mirror accepts any listed pair (including
-          // the LiteLLM slot), so the preference, not validation, picks the
-          // serving path here.
-          const switched = await runtime.commands.exec({
-            sessionId: result.session_id,
-            command: `/model ${modelSwitchValue(
-              pending.id,
-              candidates[0]?.provider,
-            )}`,
-          });
-          if (mirrorRefusedSwitch(switched?.warning)) {
-            throw new Error(String(switched.warning).trim());
-          }
-        } catch (error) {
-          // The bound model is already reflected and the session stays usable,
-          // but it is now on the profile default instead of the requested
-          // model — that mismatch must be visible, not silently swallowed
-          // (a swallowed failure looked like "the default model loaded wrong").
-          dispatch({
-            type: 'error',
-            payload: {
-              message: `Model switch failed (${
-                error?.message || error
-              }) — chat stays on the profile default.`,
-            },
-          });
+      // Some provider/model pairs only resolve in the switch RPC.
+      // Use the same confirmation flow and keep any unsent draft if refused.
+      let modelSwitchBlocked = null;
+      if (pending?.id && (result.info?.model !== pending.id ||
+          (!createdWithOverride && desiredProvider && result.info?.provider !== desiredProvider))) {
+        const switched = await modelsApiRef.current.switchModel(
+          { ...pending, provider: desiredProvider },
+          { sessionId: result.session_id },
+        );
+        if (switched.status === 'failed' || switched.status === 'cancelled') {
+          modelSwitchBlocked = switched.message || 'Model switch cancelled. Your message is still in the draft.';
         }
       }
-      dispatch({ type: 'history.loaded', payload: { messages: [] } });
-      setDraft(loadDraft('new'));
-      // The pending choice is now applied and confirmed by session.bound; drop it.
+      if (!transition.isCurrent()) return null;
+      dispatch({ type: 'history.loaded', payload: { messages: [], fresh: true } });
+      if (draftRevision === draftRevisionRef.current) setDraft(loadDraft('new'));
       if (pendingModelRef.current?.id) setPendingModel(null);
-      await refreshSessions();
-      return result;
+      // Sidebar cache failures must not undo a successfully created binding.
+      try { await refreshSessions(); } catch { /* sidebar can refresh later */ }
+      if (!transition.isCurrent()) return null;
+      return { ...result, generation: transition.generation, modelSwitchBlocked };
+    } catch (error) {
+      transition.restore(`Could not create session — ${error?.message || error}`);
+      throw error;
     } finally {
-      // A newer switch owns the flag; only the current generation releases it.
-      if (gen === sessionGenRef.current) switchingRef.current = false;
+      transition.finish();
     }
   }, [
+    sessionTransitions,
     ensureConnected,
     refreshSessions,
-    resetTurnRanSinceBind,
     runtime,
     setPendingModel,
   ]);
@@ -431,35 +459,13 @@ export function useHermesChat() {
   }, [runtime]);
 
   const resumeSession = useCallback(
-    async (sessionId, { afterDisconnect = false } = {}) => {
-      const gen = ++sessionGenRef.current;
-      const pgen = profileGenRef.current;
-      const isCurrent = () =>
-        gen === sessionGenRef.current && pgen === profileGenRef.current;
+    async (sessionId, { afterDisconnect = false, reconnect = false } = {}) => {
+      const transition = sessionTransitions.begin({ reconnect });
+      const { isCurrent } = transition;
       const openedAt = Date.now();
       let warm = false;
       let cached = null;
-      const previous = {
-        liveSessionId: stateRef.current.liveSessionId,
-        storedSessionId: stateRef.current.storedSessionId,
-        title: stateRef.current.title,
-        model: stateRef.current.model,
-      };
-
-      // Session switch boundary: clear the previous session's transcript and
-      // transient state up front (the warm-cache read below repaints within a
-      // tick) so nothing from it can render or be sent while this switch
-      // resolves. switchingRef blocks sends until the bind completes. The
-      // pending pre-session model pick dies here too: it belonged to the
-      // abandoned new chat, and surviving a resume would make the picker lie
-      // about this session and silently hijack the next createSession.
-      switchingRef.current = true;
       setPendingModel(null);
-      resetTurnRanSinceBind();
-      dispatch({
-        type: 'session.switching',
-        payload: { previousLiveSessionId: previous.liveSessionId },
-      });
       try {
         // Local-first: render the cached snapshot before any network roundtrip.
         cached = await readTranscript(cacheStore(), sessionId, profile);
@@ -505,14 +511,11 @@ export function useHermesChat() {
           targetId;
         const title = result.info?.title || result.title || cached?.title || '';
 
-        dispatch({
-          type: 'session.bound',
-          payload: {
-            liveSessionId,
-            storedSessionId,
-            title,
-            model: result.info?.model,
-          },
+        transition.bind({
+          liveSessionId, storedSessionId, title,
+          model: result.info?.model,
+          provider: result.info?.provider,
+          ...(typeof result.running === 'boolean' ? { running: result.running } : {}),
         });
 
         // One-shot usage snapshot: the ~1/s ticker only runs mid-turn, so a
@@ -557,9 +560,11 @@ export function useHermesChat() {
               messages: reconciliation.messages,
               title,
               provisional: true,
+              preserveActivity: true,
             },
           });
           dispatchPendingPrompts(result, liveSessionId);
+          setDraft(loadDraft(storedSessionId));
           return result;
         }
 
@@ -571,6 +576,7 @@ export function useHermesChat() {
             messages,
             title,
             storedSessionId,
+            preserveActivity: true,
           },
         });
         dispatchPendingPrompts(result, liveSessionId);
@@ -590,6 +596,7 @@ export function useHermesChat() {
           },
           { aliases: [sessionId, targetId, liveSessionId], profile },
         );
+        if (!isCurrent()) return null;
         markSync(cacheStore(), 'agent-open', {
           warm,
           openMs: warm ? undefined : Date.now() - openedAt,
@@ -597,50 +604,28 @@ export function useHermesChat() {
           mode: syncMode,
         });
 
-        if (afterDisconnect) {
-          dispatch({ type: 'mark.interrupted' });
+        if (afterDisconnect && result.running !== true) {
+          dispatch({ type: 'mark.interrupted', payload: { onlyIfUnsettled: true } });
         }
 
         setDraft(loadDraft(storedSessionId));
-        await refreshSessions();
+        // The view and draft are already bound; sidebar refresh is nonfatal.
+        try { await refreshSessions(); } catch { /* sidebar can refresh later */ }
         return result;
       } catch (error) {
-        if (isCurrent()) {
-          // Restore the prior view (previous binding + cached transcript) so a
-          // failed open doesn't strand an empty, send-locked chat.
-          dispatch({
-            type: 'session.bound',
-            payload: previous.liveSessionId
-              ? previous
-              : { liveSessionId: null, storedSessionId: null },
-          });
-          dispatch({
-            type: 'history.loaded',
-            payload: {
-              messages: cached?.messages || [],
-              title: previous.title,
-            },
-          });
-          dispatch({
-            type: 'error',
-            payload: {
-              message: `Could not open session — ${error?.message || error}`,
-            },
-          });
-        }
+        transition.restore(`Could not open session — ${error?.message || error}`);
         throw error;
       } finally {
-        // A newer switch owns the flag; only the current generation releases it.
-        if (isCurrent()) switchingRef.current = false;
+        transition.finish();
       }
     },
     [
       cacheStore,
+      sessionTransitions,
       dispatchPendingPrompts,
       ensureConnected,
       profile,
       refreshSessions,
-      resetTurnRanSinceBind,
       runtime,
       setPendingModel,
     ],
@@ -660,75 +645,148 @@ export function useHermesChat() {
 
   const sendMessage = useCallback(
     async (text, attachments = []) => {
-      const trimmed = String(text || '').trim();
-      if (!trimmed && attachments.length === 0) return;
-      // A session switch is in flight (composer is disabled): never let a
-      // message land in the session being left.
-      if (switchingRef.current) return;
-
-      await ensureConnected();
-      let liveSessionId = stateRef.current.liveSessionId;
-      let storedSessionId = stateRef.current.storedSessionId;
-
-      if (!liveSessionId) {
-        const created = await createSession();
-        if (!created) return; // superseded by a newer switch mid-create
-        liveSessionId = created.session_id;
-        storedSessionId = created.stored_session_id || created.session_id;
+      if (sendLockRef.current || switchingRef.current) throw new Error('A submission or session switch is already in progress');
+      const parsed = parseChatInput(text, commandCatalog);
+      if (parsed.kind === 'message' && !parsed.text && !attachments.length) return;
+      sendLockRef.current = true;
+      const pgen = profileGenRef.current;
+      const draftRevision = draftRevisionRef.current;
+      const originDraftKey = stateRef.current.storedSessionId || 'new';
+      const submittedDraft = String(text || '');
+      let gen = sessionGenRef.current;
+      const current = () => pgen === profileGenRef.current && gen === sessionGenRef.current;
+      function clearSubmittedDraft(destinationKey) {
+        if (!current() || draftRevision !== draftRevisionRef.current) return;
+        consumeOriginDraft({
+          key: originDraftKey, snapshot: submittedDraft, revision: draftRevision,
+          currentRevision: draftRevisionRef.current, current: true, load: loadDraft, save: saveDraft,
+        });
+        saveDraft(destinationKey || 'new', '');
+        setDraft('');
       }
-      // A model pick still switching (the first slash path forks an ~8s
-      // worker): wait it out, or the gateway refuses the live mirror
-      // ("session busy") and the turn runs on the OLD model while the label
-      // shows the new one — exactly the "reverts when I send" symptom.
-      await settleModelSwitchRef.current?.();
-
-      const images = attachments.filter((file) =>
-        String(file.type || '').startsWith('image/'),
-      );
-
-      const { extractedBlocks, attachmentErrors } = await prepareAttachments(
-        attachments,
-        {
-          attachImage: (image) =>
-            runtime.prompt.attachImage(liveSessionId, image),
-        },
-      );
-
-      if (attachmentErrors.length > 0) {
-        dispatch({
-          type: 'error',
-          payload: {
-            message: `Message not sent — could not read attachment${attachmentErrors.length > 1 ? 's' : ''}: ${attachmentErrors.join('; ')}`,
+      try {
+        setCommandNotice('');
+        let promptText = parsed.text;
+        const isMenu = parsed.kind === 'extension' && ['skills', 'plugins', 'mcp'].includes(parsed.name);
+        if (parsed.kind !== 'message' && attachments.length) throw new Error('Remove attachments before running a command.');
+        if (isMenu) {
+          const result = await runExtensionCommand({ commands: runtime.commands, catalog: commandCatalog, ...parsed, current });
+          if (!current()) return;
+          if (result.prompt) promptText = result.prompt;
+          else {
+            setCommandNotice(result.notice);
+            clearSubmittedDraft(originDraftKey);
+            return;
+          }
+        }
+        if (parsed.kind === 'command' || parsed.kind === 'unknown') {
+          if (parsed.kind === 'unknown') throw new Error(commandCatalog
+            ? 'Unknown command. Use /skills, /plugins, or /mcp to see what is available.'
+            : 'Command catalog unavailable. Reconnect to load plugin and skill commands.');
+          const { name, arg } = parsed;
+          let notice = '';
+          if (name === 'help') notice = 'Use /skills or /plugins to find a command, then type its name and request. Use /mcp to see servers and tool counts. Type // to send a literal slash.';
+          else if (name === 'status') notice = selectRunStatus(stateRef.current).join(' · ');
+          else if (name === 'usage') notice = stateRef.current.usage ? JSON.stringify(stateRef.current.usage, null, 2) : 'Usage is not available for this session.';
+          else if (name === 'compress' || name === 'compact') throw new Error('Manual compaction is unavailable in this chat.');
+          else if (name === 'new' || name === 'reset') {
+            if (arg) throw new Error(`/${name} takes no arguments.`);
+            const creation = createSession();
+            gen = sessionGenRef.current;
+            const created = await creation;
+            if (!created || pgen !== profileGenRef.current || created.generation !== sessionGenRef.current) return;
+            // createSession restores the saved new-chat draft; never clear it.
+            setCommandNotice('New session created.');
+            return;
+          } else if (name === 'title') {
+            const id = stateRef.current.storedSessionId;
+            if (!id || !arg) throw new Error('Use /title followed by a title in an open session.');
+            await renameSessionInList(id, arg);
+            if (!current()) return;
+            dispatch({ type: 'session.bound', payload: { liveSessionId: stateRef.current.liveSessionId, storedSessionId: id, title: arg, model: stateRef.current.model } });
+            notice = 'Session renamed.';
+          } else if (name === 'model') {
+            const model = findModelSelection(modelsApiRef.current?.models?.groups, arg, stateRef.current.provider);
+            const outcome = await modelsApiRef.current.switchModel(model);
+            if (!current() || outcome.status === 'cancelled') return;
+            if (outcome.status === 'failed') throw new Error(outcome.message);
+            if (outcome.status === 'pending') notice = `${model.id} selected for the new chat.`;
+          }
+          if (!current()) return;
+          setCommandNotice(notice);
+          if (draftRevision === draftRevisionRef.current) {
+            saveDraft(stateRef.current.storedSessionId || 'new', '');
+            setDraft('');
+          }
+          return;
+        }
+        await ensureConnected();
+        if (!current()) throw new Error('Session changed; message not sent.');
+        let liveSessionId = stateRef.current.liveSessionId;
+        let storedSessionId = stateRef.current.storedSessionId;
+        if (!liveSessionId) {
+          const creation = createSession();
+          gen = sessionGenRef.current;
+          const created = await creation;
+          if (!created || pgen !== profileGenRef.current || created.generation !== sessionGenRef.current) throw new Error('Session changed; message not sent.');
+          gen = created.generation;
+          if (created.modelSwitchBlocked) throw new Error(created.modelSwitchBlocked);
+          liveSessionId = created.session_id;
+          storedSessionId = created.stored_session_id || created.session_id;
+        }
+        await settleModelSwitchRef.current?.();
+        if (!current()) throw new Error('Session changed; message not sent.');
+        if (parsed.kind === 'extension' && !isMenu) {
+          // A fresh chat can have a different project catalog after session creation.
+          const catalog = await catalogCacheRef.current.load(runtime, liveSessionId);
+          if (!current()) return;
+          const result = await runExtensionCommand({ commands: runtime.commands, catalog, sessionId: liveSessionId, ...parsed, current });
+          if (!current()) return;
+          if (result.notice) {
+            setCommandNotice(result.notice);
+            clearSubmittedDraft(storedSessionId);
+            return;
+          }
+          promptText = result.prompt;
+        }
+        const images = attachments.filter((file) => String(file.type || '').startsWith('image/'));
+        const { extractedBlocks, attachmentErrors } = await prepareAttachments(attachments, {
+          attachImage: (image) => {
+            if (!current()) throw new Error('Session changed');
+            return runtime.prompt.attachImage(liveSessionId, image);
           },
         });
-        throw Object.assign(new Error('attachment send aborted'), {
-          code: 'ATTACHMENT_ABORT',
+        if (!current()) throw new Error('Session changed; message not sent.');
+        if (attachmentErrors.length) throw new Error(`Could not read attachments: ${attachmentErrors.join('; ')}`);
+        await submitTurn({
+          dispatch: (action) => { if (current()) dispatch(action); },
+          id: `user-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          text: parsed.kind === 'extension' ? submittedDraft : parsed.text,
+          attachments: attachments.map(({ name, type, size }) => ({ name, type, size })),
+          submit: async () => {
+            const input = promptText + extractedBlocks.join('') || (images.length ? '(attached image)' : '(attached file)');
+            const receipt = await runtime.prompt.submit(liveSessionId, input);
+            if (receipt?.status === 'rejected') throw new Error('Hermes rejected this turn.');
+          },
         });
+        if (!current()) return;
+        clearSubmittedDraft(storedSessionId);
+        await refreshSessions();
+      } catch (error) {
+        if (!current()) throw supersededSubmissionError();
+        if (current()) {
+          setCommandNotice(error?.message || 'Submission failed.');
+          if (draftRevision === draftRevisionRef.current) {
+            setDraft(String(text || ''));
+            saveDraft(stateRef.current.storedSessionId || 'new', String(text || ''));
+          }
+        }
+        throw error;
+      } finally {
+        sendLockRef.current = false;
       }
-
-      dispatch({
-        type: 'user.message',
-        payload: {
-          text: trimmed,
-          attachments: attachments.map((file) => ({
-            name: file.name,
-            type: file.type,
-            size: file.size,
-          })),
-        },
-      });
-
-      saveDraft(storedSessionId || 'new', '');
-      setDraft('');
-
-      await runtime.prompt.submit(
-        liveSessionId,
-        trimmed + extractedBlocks.join('') ||
-          (images.length > 0 ? '(attached image)' : '(attached file)'),
-      );
-      await refreshSessions();
     },
-    [createSession, ensureConnected, refreshSessions, runtime],
+    [commandCatalog, createSession, ensureConnected, refreshSessions, runtime, renameSessionInList],
   );
 
   const stop = useCallback(async () => {
@@ -741,37 +799,114 @@ export function useHermesChat() {
   // user said; the recent spoken exchange rides the model input only (the
   // gateway prepends the voice-live turn note, never the system prompt).
   const sendLiveTurn = useCallback(
-    async (text, voiceContext = '') => {
+    async (text, voiceContext = '', options = {}) => {
       const trimmed = String(text || '').trim();
-      if (!trimmed) return;
+      if (!trimmed) throw new Error('Voice request is empty');
       // Same switch guard as sendMessage: never delegate into the session
       // being left.
-      if (switchingRef.current) return;
-
-      await ensureConnected();
-      let liveSessionId = stateRef.current.liveSessionId;
-
-      if (!liveSessionId) {
-        const created = await createSession();
-        if (!created) return; // superseded by a newer switch mid-create
-        liveSessionId = created.session_id;
+      if (switchingRef.current || (options.requireCanonical && sendLockRef.current)) {
+        throw new Error('A submission or session switch is already in progress');
       }
-      // Same contract as sendMessage: never submit while a model switch is
-      // still being applied.
-      await settleModelSwitchRef.current?.();
+      if (options.requireCanonical) sendLockRef.current = true;
+      const profileGeneration = profileGenRef.current;
+      try {
+        let generation = sessionGenRef.current;
+        await ensureConnected();
+        if (generation !== sessionGenRef.current) throw new Error('Chat session changed');
+        let liveSessionId = stateRef.current.liveSessionId;
+        let storedSessionId = stateRef.current.storedSessionId;
 
-      dispatch({
-        type: 'user.message',
-        payload: { text: trimmed, attachments: [] },
-      });
+        if (!liveSessionId) {
+          const created = await createSession();
+          if (!created) throw new Error('Unable to create chat session');
+          if (created.modelSwitchBlocked) throw new Error(created.modelSwitchBlocked);
+          generation = created.generation;
+          liveSessionId = created.session_id;
+          storedSessionId = created.stored_session_id || created.session_id;
+        }
+        await settleModelSwitchRef.current?.();
+        if (generation !== sessionGenRef.current) throw new Error('Chat session changed');
+        if (options.isCurrent && !options.isCurrent()) throw new Error('Voice session ended');
+        if (options.requireCanonical && stateRef.current.running) {
+          throw new Error('Hermes is busy with another request');
+        }
 
-      await runtime.prompt.submit(liveSessionId, trimmed, {
-        surface: 'voice-live',
-        voice_context: String(voiceContext || '').slice(0, 6000),
-      });
-      await refreshSessions();
+        const isCurrent = () => profileGeneration === profileGenRef.current &&
+          generation === sessionGenRef.current &&
+          (!options.isCurrent || options.isCurrent()) && !switchingRef.current;
+        const fetchSnapshot = async (currentCheck) => {
+          let timer;
+          try {
+            return await Promise.race([
+              fetchCanonicalRestSnapshot({
+                storedSessionId,
+                profile,
+                fetchMessages: runtime.sessions.getMessages,
+                isCurrent: currentCheck,
+                maxPages: 8,
+                maxRows: 4000,
+              }),
+              new Promise((resolve) => {
+                timer = setTimeout(() => resolve({ complete: false, status: 'timeout' }), 10000);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        };
+        const snapshot = options.requireCanonical
+          ? await fetchSnapshot(isCurrent)
+          : null;
+        if (options.requireCanonical && !snapshot?.complete) {
+          throw new Error('Could not verify the current chat history');
+        }
+        if (!isCurrent()) throw new Error('Chat session changed');
+        if (options.requireCanonical && stateRef.current.running) {
+          throw new Error('Hermes is busy with another request');
+        }
+
+        const turnId = globalThis.crypto.randomUUID();
+        const messageId = 'voice-' + turnId;
+        dispatch({
+          type: 'user.message',
+          payload: { id: messageId, text: trimmed, attachments: [], turnId },
+        });
+
+        try {
+          const receipt = await runtime.prompt.submit(liveSessionId, trimmed, {
+            surface: 'voice-live',
+            voice_context: String(voiceContext || '').slice(0, 6000),
+          });
+          if (receipt?.status === 'rejected') throw new Error('Hermes rejected this turn.');
+        } catch (error) {
+          dispatch({ type: 'user.refused', payload: { id: messageId } });
+          throw error;
+        }
+        void refreshSessions().catch(() => undefined);
+        const baselineId = snapshot?.messages.at(-1)?.id || 0;
+        let observedVoicePrompt = false;
+        const readResult = options.requireCanonical ? async () => {
+          const current = stateRef.current;
+          if (!isCurrent() || (current.liveSessionId && current.liveSessionId !== liveSessionId)) {
+            throw new Error('Chat session changed before Hermes finished');
+          }
+          const ownership = voiceTurnOwnership(current.messages, messageId);
+          if (ownership === 'missing' && !observedVoicePrompt) return null;
+          if (ownership !== 'current') throw new Error('The voice request was superseded');
+          observedVoicePrompt = true;
+          const result = await fetchSnapshot(() => isCurrent() &&
+            stateRef.current.liveSessionId === liveSessionId &&
+            voiceTurnOwnership(stateRef.current.messages, messageId) === 'current');
+          if (result.status === 'stale') throw new Error('Chat session changed before Hermes finished');
+          if (!result.complete) return null;
+          return findCanonicalVoiceReply(result.messages, baselineId, trimmed);
+        } : null;
+        return { turnId, liveSessionId, readResult };
+      } finally {
+        if (options.requireCanonical) sendLockRef.current = false;
+      }
     },
-    [createSession, ensureConnected, refreshSessions, runtime],
+    [createSession, ensureConnected, refreshSessions, runtime, profile],
   );
 
   const respondApproval = useCallback(
@@ -947,9 +1082,53 @@ export function useHermesChat() {
   );
 
   const updateDraft = useCallback((value) => {
+    if (switchingRef.current) return;
+    draftRevisionRef.current += 1;
     setDraft(value);
     saveDraft(stateRef.current.storedSessionId || 'new', value);
   }, []);
+
+  // A busy acknowledgement belongs to the captured view, not to the turn that
+  // happened to be running when it was submitted. A later edit is separate.
+  const submitBusyMessage = useCallback((action, text, context) => {
+    const currentState = stateRef.current;
+    const liveId = currentState.liveSessionId;
+    const storedId = currentState.storedSessionId;
+    const originDraftKey = storedId || 'new';
+    const originDraft = draft;
+    const draftRevision = draftRevisionRef.current;
+    const profileGen = profileGenRef.current;
+    const sessionGen = sessionGenRef.current;
+    const stamp = { runtime, profile, profileGen, sessionGen, liveId };
+    const owned = () => profileGenRef.current === profileGen &&
+      sessionGenRef.current === sessionGen && busyViewRef.current.runtime === runtime &&
+      busyViewRef.current.profile === profile && !switchingRef.current &&
+      stateRef.current.liveSessionId === liveId;
+    return runBusyInput({ action, state: currentState, context, text,
+      switching: switchingRef.current, modelSwitching: modelsApiRef.current?.switching !== false,
+      runtime, profile, profileGen, sessionGen, draftRevision, originDraft, storedId,
+      lock: sendLockRef, scope: busyCanonicalScopeRef, owned,
+      consume: () => {
+        if (text !== originDraft) return;
+        const consumed = consumeOriginDraft({ key: originDraftKey, snapshot: originDraft,
+          revision: draftRevision, currentRevision: draftRevisionRef.current,
+          current: owned(), load: loadDraftStrict, save: clearDraftStrict });
+        if (consumed) setDraft('');
+      },
+      notice: setCommandNotice,
+      setSubmitting: (active) => {
+        if (active) setBusyPending(stamp);
+        else setBusyPending((pending) => releaseBusyPending(pending, stamp));
+      },
+    }).finally(() => {
+      if (owned() && canonicalAliveRef.current) setCanonicalRefreshSignal((value) => value + 1);
+    });
+  }, [draft, profile, runtime, setBusyPending, setCanonicalRefreshSignal]);
+  const queueMessage = useCallback((text, context) => submitBusyMessage('queue', text, context), [submitBusyMessage]);
+  const steerMessage = useCallback((text, context) => submitBusyMessage('steer', text, context), [submitBusyMessage]);
+  const busySubmitting = busyPendingForView(busyPending, { runtime, profile,
+    profileGen: profileGenRef.current, sessionGen: sessionGenRef.current,
+    liveId: state.liveSessionId, switching: switchingRef.current });
 
   // Profile switch is a generation boundary: bump the generation, clear the
   // active session + pending model synchronously (before the swapped runtime's
@@ -959,15 +1138,16 @@ export function useHermesChat() {
     (name) => {
       const next = name || '';
       if (next === profileName) return;
-      const gen = ++profileGenRef.current;
-      pendingResumeGenRef.current = gen;
-      dispatch({ type: 'reset.session' });
+      profileGenRef.current += 1;
+      sessionTransitions.resetForProfile();
+      setCommandNotice('');
+      dispatch({ type: 'reset.session', payload: { profile: next } });
       setPendingModel(null);
       setDraft(loadDraft('new'));
       setProfileName(next);
       savePanelState({ ...loadPanelState(), hermesProfile: next });
     },
-    [profileName],
+    [profileName, sessionTransitions, setPendingModel, setProfileName],
   );
 
   const profilesApi = useHermesProfiles({
@@ -975,24 +1155,24 @@ export function useHermesChat() {
     ready: state.connectionState === 'open',
   });
 
-  const handleModelError = useCallback((error) => {
-    dispatch({
-      type: 'error',
-      payload: { message: error?.message || 'Model operation failed' },
-    });
+  const getModelSwitchGeneration = useCallback(() => sessionGenRef.current, []);
+  const applyModelSelection = useCallback((sessionId, model, provider) => {
+    dispatch({ type: 'model.applied', payload: { sessionId, model, provider } });
   }, []);
-
   const modelsApi = useHermesModels({
     runtime,
     currentModel: state.model,
+    currentProvider: state.provider,
     sessionId: state.liveSessionId,
     ready: state.connectionState === 'open',
+    generation: sessionGenRef.current,
+    getGeneration: getModelSwitchGeneration,
     pendingModel,
     setPendingModel,
-    sessionRunning: state.running,
-    turnRanSinceBind,
-    onError: handleModelError,
+    onApplied: applyModelSelection,
   });
+
+  modelsApiRef.current = modelsApi;
 
   useEffect(() => {
     defaultModelRef.current = modelsApi.defaultModel;
@@ -1006,8 +1186,46 @@ export function useHermesChat() {
     modelsLoadingRef.current = modelsApi.loading;
   }, [modelsApi.loading]);
 
+  // Derive eligibility from this render, not the effect-synchronized refs.
+  const canonicalEligible = useMemo(() => {
+    if (!busyCanonicalScopeRef.current || state.running) return false;
+    return canonicalRefreshEligible({ runtime, profile, profileGen: profileGenRef.current,
+      sessionGen: sessionGenRef.current, liveSessionId: state.liveSessionId,
+      storedSessionId: state.storedSessionId, switching: switchingRef.current,
+      blocked: sendLockRef.current || busySubmitting || modelsApi.switching !== false, state });
+  }, [runtime, profile, state, busySubmitting, modelsApi.switching]);
+
+  useEffect(() => {
+    canonicalRefreshDriverRef.current.signal();
+  }, [canonicalRefreshSignal, canonicalEligible, runtime, profile, state.liveSessionId,
+    state.storedSessionId, busyPending, modelsApi.switching]);
+
+  useEffect(() => {
+    const pending = pendingCanonicalCommitRef.current;
+    const view = getCanonicalView();
+    if (!pending || pending.started || !canonicalCommitMatches(pending, state.canonicalRefreshReceipt, view, busyCanonicalScopeRef.current)) return;
+    pending.started = true;
+    const epoch = canonicalEpochRef.current;
+    const stillCurrent = () => canonicalAliveRef.current && canonicalEpochRef.current === epoch &&
+      pendingCanonicalCommitRef.current === pending &&
+      canonicalCommitMatches(pending, stateRef.current.canonicalRefreshReceipt, getCanonicalView(), busyCanonicalScopeRef.current);
+    writeTranscript(cacheStore(), pending.scope.storedSessionId, {
+      messages: pending.snapshot.messages, title: view.state.title,
+    }, { profile: pending.scope.profile }).then(() => {
+      if (!stillCurrent()) return;
+      if (!pending.marker.trackLaterTurns) busyCanonicalScopeRef.current = null;
+      pendingCanonicalCommitRef.current = null;
+    }).catch(() => {
+      if (stillCurrent()) setCommandNotice('Reopen the chat and check its history before sending again.');
+    });
+  }, [state.canonicalRefreshReceipt, canonicalEligible, getCanonicalView, cacheStore]);
+
   return {
     state,
+    nativeActivity,
+    sessionSwitching: switchOwner !== null,
+    commandNotice,
+    commandCatalog,
     sessions: sessionsApi.sessions,
     sessionsLoading: sessionsApi.sessionsLoading,
     sessionsError: sessionsApi.sessionsError,
@@ -1023,6 +1241,9 @@ export function useHermesChat() {
     createSession,
     resumeSession,
     sendMessage,
+    queueMessage,
+    steerMessage,
+    busySubmitting,
     sendLiveTurn,
     stop,
     respondApproval,
@@ -1039,6 +1260,11 @@ export function useHermesChat() {
     models: modelsApi.models,
     currentModel: modelsApi.currentModel,
     currentTier: modelsApi.currentTier,
+    currentProvider: modelsApi.currentProvider,
+    modelConfirmation: modelsApi.confirmation,
+    respondToModelSwitch: modelsApi.respondToSwitch,
+    modelNotice: modelsApi.notice,
+    modelQueued: modelsApi.queued,
     defaultModel: modelsApi.defaultModel,
     modelsLoading: modelsApi.loading,
     modelSwitching: modelsApi.switching,

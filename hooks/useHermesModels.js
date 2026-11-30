@@ -2,255 +2,190 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { normalizeModelOptions } from '@/lib/hermes/modelOptions';
-import { buildTierCatalog, tierForModel } from '@/lib/hermes/tierModels';
-import {
-  mirrorRefusedSwitch,
-  modelSwitchValue,
-  shouldFastSwitch,
-} from '@/lib/hermes/modelSwitch';
+import { buildTierCatalog } from '@/lib/hermes/tierModels';
+import { requestModelSwitch } from '@/lib/hermes/modelSwitch';
 import { fetchLlmTiers } from '@/lib/hermes/api';
 
-/**
- * Model catalog + switching for the composer picker, driven by the LLM tier
- * registry (cheap / fast / balanced / …).
- *
- * The effective model is NEVER owned here — it is the canonical `state.model`
- * fed by `session.bound`/`session.info` and passed in as `currentModel`, so the
- * picker reflects every real change (dropdown switch, `/model` typed in the
- * composer, resume, reconnect, future agent routing) without a second source of
- * truth. Each tier resolves to a model that is also switchable via Hermes; a
- * pick dispatches `/model <id> --provider <slug>` (slash.exec → session.info).
- * Before a session exists, the choice parks as `pendingModel` and is applied at
- * `session.create` (see the facade), then confirmed by `session.bound`. A
- * mid-session pick is shown optimistically (display-only) until session.info
- * confirms it, so the trigger label never waits out the slash roundtrip.
- *
- * @param {{
- *   runtime: object,
- *   currentModel: string,
- *   sessionId?: string | null,
- *   ready?: boolean,
- *   pendingModel?: { id: string, provider?: string, label?: string } | null,
- *   setPendingModel: (next: { id: string, provider?: string, label?: string } | null) => void,
- *   sessionRunning?: boolean,
- *   turnRanSinceBind?: boolean,
- *   onError?: (error: Error) => void,
- * }} args
- */
 export function useHermesModels({
   runtime,
   currentModel,
-  sessionId = null,
-  ready = false,
-  pendingModel = null,
+  currentProvider,
+  sessionId,
+  ready,
+  generation,
+  getGeneration,
+  pendingModel,
   setPendingModel,
-  sessionRunning = false,
-  turnRanSinceBind = false,
-  onError,
+  onApplied,
 }) {
   const [raw, setRaw] = useState(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
-  const [switching, setSwitching] = useState(false);
-  // Optimistic mid-session switch display: shown immediately on pick, then
-  // reconciled — cleared once the canonical model (session.info) confirms it,
-  // on failure, or after a safety timeout. The slash roundtrip plus
-  // session.info re-emission normally lands within a second or two; the
-  // timeout only guards a silent gateway so the label can never stick.
-  const [optimistic, setOptimistic] = useState(null);
   const [tiers, setTiers] = useState(null);
+  const [operation, setOperation] = useState(null);
+  const [queued, setQueued] = useState(null);
+  const [notice, setNotice] = useState(null);
   const loadedFor = useRef(null);
-  // The in-flight mid-session switch, so a send typed while a slow (first-use
-  // slash-worker ~8s) switch is still running waits for it instead of racing
-  // it — a prompt submitted mid-switch makes the gateway refuse the live
-  // mirror ("session busy") and the turn runs on the OLD model.
-  const pendingSwitchRef = useRef(null);
+  const requestRef = useRef(null);
+  const queueRef = useRef(null);
+
+  const clearQueue = useCallback(() => {
+    queueRef.current = null;
+    setQueued(null);
+  }, []);
 
   useEffect(() => {
-    if (!optimistic) return undefined;
-    if (currentModel === optimistic.id) {
-      setOptimistic(null);
-      return undefined;
+    const request = requestRef.current;
+    if (request && (!ready || request.generation !== generation || request.runtime !== runtime)) {
+      requestRef.current = null;
+      request.respond?.(false);
+      setOperation(null);
     }
-    // A deferred switch (picked mid-turn; the gateway applies it at the next
-    // turn start) has no completion signal before session.info catches up —
-    // holding the label IS the truth there, so no safety timer.
-    if (optimistic.deferred) return undefined;
-    const timer = setTimeout(() => setOptimistic(null), 10000);
-    return () => clearTimeout(timer);
-  }, [currentModel, optimistic]);
+    const pick = queueRef.current;
+    if (pick && (!ready || pick.generation !== generation || pick.runtime !== runtime)) clearQueue();
+  }, [clearQueue, generation, ready, runtime]);
 
-  // A session switch invalidates the pick instantly — the optimistic label
-  // belonged to the session being left, never to the one being opened.
-  const optimisticForRef = useRef(sessionId);
-  useEffect(() => {
-    if (optimisticForRef.current !== sessionId) {
-      optimisticForRef.current = sessionId;
-      setOptimistic(null);
-    }
-  }, [sessionId]);
+  useEffect(() => () => {
+    const request = requestRef.current;
+    requestRef.current = null;
+    request?.respond?.(false);
+  }, []);
 
-  // Tier registry (same-origin app route). Independent of the Hermes WS.
   useEffect(() => {
     let alive = true;
-    fetchLlmTiers()
-      .then((rows) => {
-        if (alive) setTiers(rows);
-      })
-      .catch(() => {
-        if (alive) setTiers([]); // buildTierCatalog falls back to raw catalog
-      });
-    return () => {
-      alive = false;
-    };
+    fetchLlmTiers().then(rows => { if (alive) setTiers(rows); })
+      .catch(() => { if (alive) setTiers([]); });
+    return () => { alive = false; };
   }, []);
-
-  const reload = useCallback(async () => {
-    setCatalogLoading(true);
-    try {
-      const result = await runtime.models.options();
-      setRaw(result);
-      loadedFor.current = runtime;
-    } catch (error) {
-      onError?.(error);
-    } finally {
-      setCatalogLoading(false);
-    }
-  }, [onError, runtime]);
 
   useEffect(() => {
-    if (ready && loadedFor.current !== runtime) {
-      reload();
+    if (!ready || loadedFor.current === runtime) return;
+    let alive = true;
+    setCatalogLoading(true);
+    runtime.models.options().then(result => {
+      if (!alive) return;
+      setRaw({ runtime, result });
+      loadedFor.current = runtime;
+    }).catch(() => {
+      if (alive) setRaw(null);
+    }).finally(() => {
+      if (alive) setCatalogLoading(false);
+    });
+    return () => { alive = false; };
+  }, [ready, runtime]);
+
+  const models = useMemo(() => buildTierCatalog(tiers || [],
+    normalizeModelOptions(raw?.runtime === runtime ? raw.result : null)), [raw, runtime, tiers]);
+  const tierModels = models.groups.find(group => group.slug === 'tier')?.models;
+  const defaultModel = tierModels?.find(model => model.tier === 'fast') || null;
+
+  const switchModel = useCallback((model, options = {}) => {
+    const liveId = options.sessionId ?? sessionId;
+    const owner = getGeneration();
+    if (!model?.id) return Promise.resolve({ status: 'failed', message: 'Choose a model first.' });
+    if (!liveId) {
+      // Use the requested provider first and retain the tier's ordered fallback list.
+      setPendingModel({ ...model, providers: [model.provider, ...(model.providers || [])].filter(Boolean) });
+      return Promise.resolve({ status: 'pending' });
     }
-  }, [ready, reload, runtime]);
-
-  const models = useMemo(
-    () => buildTierCatalog(tiers || [], normalizeModelOptions(raw)),
-    [raw, tiers],
-  );
-
-  // Friendly label for the trigger: the tier backing the canonical model, if any.
-  const currentTier = useMemo(
-    () => tierForModel(tiers || [], currentModel),
-    [tiers, currentModel],
-  );
-
-  // Display values: the optimistic pick wins until the canonical model
-  // confirms (or the pick fails / times out). The tier label resolves through
-  // the same registry, so picking "fast" shows "fast" instantly.
-  const displayModel = optimistic?.id || currentModel;
-  const displayTier = optimistic
-    ? tierForModel(tiers || [], optimistic.id) || optimistic.label || null
-    : currentTier;
-
-  // The model sessions default to when the user hasn't picked one: the chat
-  // default tier (fast), resolved through the same catalog the picker uses so
-  // provider attribution matches a manual pick. Null until the tier registry
-  // and catalog load — createSession then falls back to the profile default.
-  const defaultModel = useMemo(() => {
-    const tiersGroup = models.groups?.find((group) => group.slug === 'tier');
-    return tiersGroup?.models.find((model) => model.tier === 'fast') || null;
-  }, [models]);
-
-  const loading = catalogLoading || tiers === null;
-
-  // Resolves when any in-flight mid-session switch settles (success or
-  // failure). sendMessage/sendLiveTurn await this so a turn can never be
-  // submitted while the gateway still refuses live model mirrors.
-  const settlePendingSwitch = useCallback(async () => {
-    const pending = pendingSwitchRef.current;
-    if (pending) await pending;
-  }, []);
-
-  const switchModel = useCallback(
-    (model) => {
-      const modelId = typeof model === 'string' ? model : model?.id;
-      if (!modelId) return;
-      const provider = typeof model === 'string' ? undefined : model?.provider;
-      if (!sessionId) {
-        // No live session yet: remember the choice, applied at create time.
-        setPendingModel({
-          id: modelId,
-          provider,
-          label: typeof model === 'string' ? undefined : model?.label,
+    if (requestRef.current?.generation === owner || queueRef.current?.generation === owner) {
+      return Promise.resolve({ status: 'failed', message: 'A model switch is already in progress.' });
+    }
+    const request = { generation: owner, runtime, sessionId: liveId, respond: null, promise: null };
+    requestRef.current?.respond?.(false);
+    requestRef.current = request;
+    const current = () => requestRef.current === request && getGeneration() === owner && runtime.connectionState === 'open';
+    const announce = (message) => setNotice({ generation: owner, message });
+    setNotice(null);
+    setOperation({ generation: owner });
+    request.promise = (async () => {
+      try {
+        const result = await requestModelSwitch({
+          runtime, sessionId: liveId, model, current,
+          confirm: (message) => new Promise(resolve => {
+            request.respond = resolve;
+            setOperation({ generation: owner, confirmation: { model: model.id, message } });
+          }),
         });
-        return;
+        if (!current()) return { status: 'cancelled' };
+        if (result.status === 'cancelled') {
+          announce('Kept the current model.');
+        } else if (result.status === 'queued') {
+          const previous = { model: currentModel, provider: currentProvider };
+          const pick = { generation: owner, runtime, sessionId: liveId, model: result.model, previous, started: false };
+          queueRef.current = pick;
+          setQueued(pick);
+        } else {
+          clearQueue();
+          if (result.status === 'applied') onApplied(liveId, result.model, result.provider);
+          if (result.warning) announce(result.warning);
+        }
+        return result;
+      } catch (error) {
+        if (!current()) return { status: 'cancelled' };
+        const message = error?.message || 'Model switch failed.';
+        announce(message);
+        return { status: 'failed', message };
+      } finally {
+        if (requestRef.current === request) {
+          requestRef.current = null;
+          setOperation(null);
+        }
       }
-      // Reflect the pick immediately — the switch transport can take a beat
-      // (first-use slash path ~8s), and waiting for it read as "switching is
-      // slow". Reverted on failure; reconciled by the effect above.
-      setOptimistic({
-        id: modelId,
-        label: typeof model === 'string' ? undefined : model?.label,
-      });
-      const attempt = (async () => {
-        if (shouldFastSwitch({ sessionRunning, turnRanSinceBind })) {
-          // config.set: ~200ms; while a turn runs the gateway defers the pick
-          // to the next turn start (result.deferred) — the intended mid-turn
-          // behavior, no busy refusal.
-          const result = await runtime.config.set(
-            sessionId,
-            'model',
-            modelSwitchValue(modelId, provider),
-          );
-          if (result?.error) {
-            throw new Error(result.error.message || 'model switch failed');
-          }
-          setOptimistic({ id: modelId, deferred: Boolean(result?.deferred) });
-          return;
-        }
-        // slash.exec: the only transport that applies before the session's
-        // first turn (config.set would be silently dropped by the later agent
-        // build). The mirror result MUST be checked: a busy session still
-        // answers "✓ Model switched" (the slash worker's own output) while
-        // the warning field carries "session busy — …" meaning NOT applied.
-        const result = await runtime.commands.exec({
-          sessionId,
-          command: `/model ${modelSwitchValue(modelId, provider)}`,
-        });
-        if (mirrorRefusedSwitch(result?.warning)) {
-          throw new Error(String(result.warning).trim());
-        }
-      })();
-      pendingSwitchRef.current = attempt;
-      setSwitching(true);
-      attempt
-        .catch((error) => {
-          setOptimistic(null);
-          onError?.(
-            error?.message
-              ? error
-              : new Error(
-                  `Model switch to ${modelId} did not apply — try again once the current reply finishes.`,
-                ),
-          );
-        })
-        .finally(() => {
-          setSwitching(false);
-          if (pendingSwitchRef.current === attempt) {
-            pendingSwitchRef.current = null;
-          }
-        });
-    },
-    [
-      onError,
-      runtime,
-      sessionId,
-      sessionRunning,
-      setPendingModel,
-      turnRanSinceBind,
-    ],
-  );
+    })();
+    return request.promise;
+  }, [clearQueue, currentModel, currentProvider, getGeneration, onApplied, runtime, sessionId, setPendingModel]);
 
+  const respondToSwitch = useCallback((accepted) => {
+    const request = requestRef.current;
+    if (!request?.respond) return;
+    const respond = request.respond;
+    request.respond = null;
+    setOperation({ generation: request.generation });
+    respond(accepted && request.generation === getGeneration() && request.runtime.connectionState === 'open');
+  }, [getGeneration]);
+
+  const settlePendingSwitch = useCallback(async () => {
+    const request = requestRef.current;
+    if (!request || request.generation !== getGeneration()) return;
+    const result = await request.promise;
+    if (result.status === 'failed' || result.status === 'cancelled') {
+      throw new Error(result.message || 'Model switch cancelled. Your message is still in the draft.');
+    }
+  }, [getGeneration]);
+
+  const handleModelEvent = useCallback((event) => {
+    const pick = queueRef.current;
+    if (!pick || pick.generation !== getGeneration() || pick.sessionId !== event?.session_id) return;
+    if (event.type === 'notification.show' && (event.payload?.key || event.payload?.id) === 'model_switch.dropped') {
+      clearQueue();
+      setNotice({ generation: pick.generation, message: event.payload.text || 'Hermes could not apply the queued model.' });
+    } else if (event.type === 'message.start') {
+      pick.started = true;
+    } else if (pick.started && (event.type === 'message.complete' || event.type === 'error')) {
+      clearQueue();
+    }
+  }, [clearQueue, getGeneration]);
+
+  const queuedPick = queued?.generation === generation ? queued : null;
+  const active = queuedPick?.previous || { model: currentModel, provider: currentProvider };
+  const visibleOperation = ready && operation?.generation === generation ? operation : null;
   return {
     models,
-    currentModel: displayModel,
-    currentTier: displayTier,
+    currentModel: active.model,
+    currentProvider: active.provider,
+    currentTier: tierModels?.find(model =>
+      model.id === active.model && (!active.provider || model.provider === active.provider),
+    )?.tier || null,
     defaultModel,
     pendingModel,
-    loading,
-    switching,
+    loading: catalogLoading || tiers === null,
+    switching: Boolean(visibleOperation),
+    queued: Boolean(queuedPick),
+    confirmation: visibleOperation?.confirmation,
+    notice: (notice?.generation === generation && notice.message) || (queuedPick ? `${queuedPick.model} queued for the next turn.` : ''),
     switchModel,
+    respondToSwitch,
     settlePendingSwitch,
-    reload,
+    handleModelEvent,
   };
 }

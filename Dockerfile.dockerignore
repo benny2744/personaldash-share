@@ -1,0 +1,37 @@
+# Docker uses this file instead of .dockerignore for the production Dockerfile.
+# Keep common exclusions in sync with .dockerignore.
+Dockerfile
+.dockerignore
+node_modules
+npm-debug.log
+README.md
+.next
+.git
+.pnpm-store
+.env
+.env.*
+.tmp_*
+docs
+*.md
+!lib/meetingPipeline/opencode/agents/meeting-*.md
+visual-design.html
+
+# Lab-only proxy and build/runtime inputs; shared labMode/labSafety stay in app.
+proxy.js
+Dockerfile.lab
+Dockerfile.lab.dockerignore
+docker-entrypoint.lab.sh
+prisma.lab.config.ts
+scripts/lab-*.mjs
+retrieval-lab-datasets
+
+# Private design notes are independent of the analysis data used at runtime.
+analysis/*.md
+
+# Test-only sources and fixtures, not production analysis data.
+scripts/smoke-production-migrations.mjs
+scripts/migration-deps-key.mjs
+**/*.test.js
+**/*.test.mjs
+lib/caldav/fixtures
+scripts/voice-bench/fixtures

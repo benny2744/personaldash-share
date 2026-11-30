@@ -1,9 +1,6 @@
 # opencode meeting agents
 
-Starter opencode agent definitions for the meeting-notes pipeline. These are
-**not loaded by the app** — copy them onto the opencode **host** so the running
-`opencode serve` instance (127.0.0.1:4096) can serve them to the pipeline over
-HTTP.
+OpenCode reads formatter definitions from its host directories. The direct-model formatter reads Markdown from the application filesystem. For a shared Docker deployment, verify that the runtime user can read `/app/lib/meetingPipeline/opencode/agents/meeting-default.md` in the image.
 
 ## Install
 
@@ -22,27 +19,7 @@ running on the opencode host at `http://localhost:8083`. See
 `services/libreoffice-converter/` for the service definition and
 `docker-compose.yml` for deployment.
 
-Then restart opencode (config is loaded once at startup):
-
-```sh
-systemctl --user restart opencode.service
-# or, when running manually:
-opencode web --hostname 127.0.0.1 --port 4096
-```
-
-Verify the served contract after agent changes (config is only read at startup):
-
-```sh
-SID=$(curl -s -X POST 'http://127.0.0.1:4096/session?directory=/tmp' \
-  -H 'Content-Type: application/json' -d '{"title":"probe"}' | jq -r .id)
-curl -s -X POST "http://127.0.0.1:4096/session/$SID/message" \
-  -H 'Content-Type: application/json' \
-  -d '{"agent":"meeting-curriculum","parts":[{"type":"text","text":"List the top-level JSON keys of your output contract, comma-separated."}]}'
-```
-
-If you set `OPENCODE_SERVER_PASSWORD`, pass it when starting the server; the
-pipeline client sends HTTP Basic auth using `OPENCODE_SERVER_USERNAME` (default
-`opencode`).
+Verify the running OpenCode v2 service with authenticated `GET /api/agent`. Its `data` array contains each formatter name and its `system` prompt. Compare the prompt with the source Markdown body after the YAML frontmatter. If a served prompt is stale, follow the host’s attended restart procedure and check the endpoint again.
 
 ## What each agent does
 
@@ -61,11 +38,13 @@ pipeline client sends HTTP Basic auth using `OPENCODE_SERVER_USERNAME` (default
   the attached file directly when possible; for office/PDF files it can call the
   separate LibreOffice converter service at `http://localhost:8083/convert`.
 
+## Evidence and timing
+
+Advice stays in the discussion until someone accepts it or receives an explicit assignment. Preserve a spoken deadline such as “early March” in `due_text`, with `due_precision` set to `window` and `due` set to null.
+
 ## Editing formats
 
-These files ARE the source of each note's format. Tweak a section, rename a
-heading, or adjust the JSON rules here, restart opencode, and the next meeting
-uses the new format — no code change or Docker rebuild.
+Install updated definitions in both host directories and rebuild the application image for the direct-model formatter. The shared package uses the bundled default when a matching subtype file is absent.
 
 ## Agent-name resolution
 

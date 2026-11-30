@@ -15,8 +15,10 @@ from starlette.websockets import WebSocketState
 
 from .config import get_settings
 from .leases import LeaseError, verify_lease
+from .qwen_live import run_live
 from .qwen_asr import QwenRealtimeAsrSession, transcribe_pcm_once
 from .qwen_tts import QwenRealtimeTtsSession, synthesize_text_once
+from .qwen_report_tts import synthesize_report_finding, MAX_TEXT_CHARS as REPORT_MAX_TEXT_CHARS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("pipecat-voice")
@@ -137,6 +139,38 @@ async def http_speak(
     )
 
 
+@app.post("/v1/report-finding-speech")
+async def http_report_finding_speech(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> Response:
+    """Synthesize one short finding for Assistant report playback."""
+    _check_internal(authorization)
+    body = await request.json()
+    text = body.get("text") if isinstance(body, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=400, detail="Missing text")
+    if len(text) > REPORT_MAX_TEXT_CHARS:
+        raise HTTPException(status_code=413, detail="Text too long")
+    try:
+        wav = await synthesize_report_finding(
+            text, api_key=settings.live_api_key, ws_base=settings.live_ws_base,
+        )
+    except Exception as exc:  # Provider details can contain credentials or signed URLs.
+        logger.warning("Report speech synthesis failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Report speech synthesis failed") from exc
+    return Response(
+        content=wav,
+        media_type="audio/wav",
+        headers={
+            "X-Hermes-TTS-Provider": "qwen",
+            "X-Hermes-TTS-Model": "qwen3-tts-flash",
+            "X-Hermes-TTS-Voice": "Cherry",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 HEARTBEAT_INTERVAL_SEC = 15
 
 
@@ -167,19 +201,37 @@ async def _voice_ws_handler(
     token: str,
 ) -> None:
     await websocket.accept()
-    if not settings.configured:
-        await _send_json(
-            websocket,
-            {"type": "error", "message": "Voice service is not configured"},
-        )
-        await websocket.close(code=1013)
-        return
-
     try:
         lease = verify_lease(token, secret=settings.lease_secret)
     except LeaseError as exc:
         await _send_json(websocket, {"type": "error", "message": str(exc)})
         await websocket.close(code=1008)
+        return
+
+    if lease.mode == "live":
+        if not settings.live_api_key or not settings.live_ws_base:
+            await _send_json(websocket, {"type": "error", "message": "Qwen Audio Live is not configured", "fatal": True})
+            await websocket.close(code=1013)
+            return
+        heartbeat = asyncio.create_task(_heartbeat_loop(websocket))
+        try:
+            await run_live(
+                websocket, settings.live_api_key, settings.live_ws_base,
+                duration=1800, assistant=websocket.query_params.get("assistant") == "1",
+                rtc=websocket.query_params.get("assistant") == "1" and websocket.query_params.get("rtc") == "1",
+            )
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+            try:
+                await websocket.close()
+            except (RuntimeError, WebSocketDisconnect):
+                pass
+        return
+
+    if not settings.configured:
+        await _send_json(websocket, {"type": "error", "message": "Voice service is not configured"})
+        await websocket.close(code=1013)
         return
 
     started = time.monotonic()

@@ -6,6 +6,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Fixed upstream model archive. Verify before extracting it into the image.
+ADD https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip /tmp/report-picker.zip
+RUN echo "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498  /tmp/report-picker.zip" | sha256sum -c - \
+    && python -m zipfile -e /tmp/report-picker.zip /app/models \
+    && rm /tmp/report-picker.zip
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 

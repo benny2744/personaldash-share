@@ -4,7 +4,7 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/utils';
-import { buildSessionStats } from '@/lib/hermes/sessionStats';
+import { selectUsagePresentation } from '@/lib/hermes/sessionStats';
 
 const compactFormatter = new Intl.NumberFormat('en-US', {
   notation: 'compact',
@@ -18,8 +18,10 @@ const costFormatter = new Intl.NumberFormat('en-US', {
 });
 
 function fmtNum(value) {
+  if (value == null) return 'Unavailable';
   const n = Number(value);
-  if (!Number.isFinite(n) || n === 0) return '0';
+  if (!Number.isFinite(n)) return 'Unavailable';
+  if (n === 0) return '0';
   return compactFormatter.format(n);
 }
 
@@ -60,7 +62,7 @@ function StatGroup({ label, children }) {
 }
 
 function ContextBar({ stats }) {
-  const hasContext = stats.contextMax > 0;
+  const hasContext = stats.contextMax > 0 && stats.contextPercent != null;
   const percent = Math.max(
     0,
     Math.min(100, stats.contextPercent || 0),
@@ -70,10 +72,10 @@ function ContextBar({ stats }) {
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-[11px] text-[var(--text-muted)]">Context</span>
         <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-          {hasContext
+          {stats.contextMax != null
             ? `${fmtNum(stats.contextUsed)} / ${fmtNum(stats.contextMax)}`
             : fmtNum(stats.contextUsed)}
-          <span className="ml-2 text-[var(--text-muted)]">{percent}%</span>
+          <span className="ml-2 text-[var(--text-muted)]">{hasContext ? `${percent}%` : 'Percentage unavailable'}</span>
           {stats.contextEstimated ? (
             <span className="ml-1 text-[10px] text-[var(--text-muted)]">est</span>
           ) : null}
@@ -103,14 +105,17 @@ export default function SessionStatsPanel({
   usage,
   baseline,
   cold,
+  usageReceivedAt,
+  usageFresh,
+  connectionState,
   running,
   className,
 }) {
-  const stats = buildSessionStats(usage, cold, baseline);
+  const stats = selectUsagePresentation(usage, cold, baseline, { connectionState, running, usageFresh });
   const hasData = Boolean(
     usage || cold || stats.contextUsed > 0 || stats.total > 0,
   );
-  const headerSummary = stats.contextMax > 0
+  const headerSummary = stats.contextMax > 0 && stats.contextPercent != null
     ? `${stats.contextPercent}% context`
     : stats.total > 0
       ? `${fmtNum(stats.total)} tok`
@@ -118,6 +123,7 @@ export default function SessionStatsPanel({
 
   return (
     <section
+      aria-label="Session usage and context"
       className={cn(
         'flex min-h-0 flex-col border-t border-[var(--border)] bg-[var(--surface-container-low)]',
         open ? 'min-h-[150px] flex-[1] basis-0' : 'shrink-0',
@@ -160,6 +166,11 @@ export default function SessionStatsPanel({
               </p>
             ) : (
               <div className="space-y-3">
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  {stats.gatewayLabel}{usageReceivedAt ? ` · received locally ${new Date(usageReceivedAt).toLocaleTimeString()}` : ''}
+                  {cold ? ' · Saved lifetime REST totals' : ''}
+                  {cold && baseline ? ' + post-resume gateway delta' : ''}
+                </div>
                 <ContextBar stats={stats} />
 
                 <StatGroup label="Tokens">
@@ -213,7 +224,7 @@ export default function SessionStatsPanel({
                   ) : null}
                 </StatGroup>
 
-                <StatGroup label="Session totals">
+                <StatGroup label="Saved lifetime totals (REST)">
                   {stats.messageCount != null ? (
                     <StatRow label="Messages" value={fmtNum(stats.messageCount)} />
                   ) : null}

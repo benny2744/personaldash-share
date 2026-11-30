@@ -69,7 +69,7 @@ function MilkdownInner({
 
   return (
     <div
-      className={`milkdown-container ${compact ? 'milkdown-compact' : ''} ${
+      className={`milkdown-container ${readOnly ? 'milkdown-preview' : ''} ${compact ? 'milkdown-compact' : ''} ${
         loading ? 'milkdown-loading' : ''
       }`}
     >

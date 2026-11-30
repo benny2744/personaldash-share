@@ -3,7 +3,9 @@
 import { useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
+import { formatToolProgress } from '@/lib/hermes/commandStatus';
 import {
+  formatToolResult,
   formatToolStepLabel,
   summarizeToolResult,
 } from '@/lib/hermes/transcriptGrouper';
@@ -44,9 +46,10 @@ export default function ToolCard({
   if (!tool) return null;
 
   const label = formatToolStepLabel(tool);
-  const preview = summarizeToolResult(tool);
+  const progress = formatToolProgress(tool);
+  const preview = !open && compact ? summarizeToolResult(tool) : '';
   const argsText = formatArgs(tool);
-  const resultText = String(tool.error || tool.summary || tool.result || '');
+  const resultText = open ? formatToolResult(tool) : '';
   const truncated =
     !showAllResult && resultText.length > RESULT_PREVIEW_LIMIT
       ? `${resultText.slice(0, RESULT_PREVIEW_LIMIT)}…`
@@ -70,6 +73,7 @@ export default function ToolCard({
             </span>
           ) : null}
         </summary>
+        {progress ? <p className="mt-2 break-words text-[var(--text-secondary)]">{progress}</p> : null}
         {argsText ? (
           <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-[var(--text-secondary)]">
             {argsText}
@@ -114,6 +118,7 @@ export default function ToolCard({
         ) : null}
       </button>
 
+      {progress ? <div className="border-t border-[var(--border)]/50 px-2.5 py-1.5 break-words text-[11px] text-[var(--text-secondary)]">{progress}</div> : null}
       {!open && preview ? (
         <div className="border-t border-[var(--border)]/50 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
           {preview}
@@ -122,7 +127,8 @@ export default function ToolCard({
 
       {open ? (
         <div className="space-y-2 border-t border-[var(--border)]/50 px-2.5 py-2">
-          {argsText ? (
+          {progress ? <p className="mt-2 break-words text-[var(--text-secondary)]">{progress}</p> : null}
+        {argsText ? (
             <div>
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 Input

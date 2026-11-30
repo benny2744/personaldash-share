@@ -35,8 +35,12 @@ A self-hosted workspace dashboard over a folder of Markdown notes:
 Files replaces the standalone Vault page. The repository contains application
 code and placeholder configuration; supply your own vault, identities, and keys.
 
-Markdown files are the source of truth; Postgres is a rebuildable derived
-index. Web edits write frontmatter back to the files.
+Vault notes live in Markdown. PostgreSQL indexes those notes and owns records
+such as settings, local calendar events, and meeting jobs. Restore those records
+from a database backup. Vault editor saves detect conflicting body changes and
+preserve the latest frontmatter. To replace an existing note through the API,
+send the GET response’s `contentHash` as `baseHash` or in the `If-Match` header.
+A missing precondition returns HTTP 428 and a stale one returns HTTP 409.
 
 > **Security:** there is no authentication. Run it behind a reverse proxy
 > with TLS on a private network (or add auth at the proxy).
@@ -131,11 +135,17 @@ Full procedure — apply, build, publish, test gates: see
 
 Audio uploads need S3-compatible storage (`MEETING_S3_*`), a transcription
 provider (`QWEN_FILETRANS_*` / `QWEN_ASR_API_KEY`), and a meeting LLM
-(`MEETING_LLM_*`, OpenAI-compatible). The format stage defaults to
-deterministic in-code passes; set `MEETING_FORMATTER=opencode` to use
-[opencode](https://opencode.ai) formatter agents instead — copy
-[`lib/meetingPipeline/opencode/agents/`](lib/meetingPipeline/opencode/) onto
-the opencode host and see its README.
+(`MEETING_LLM_*`, OpenAI-compatible). By default, the meeting model formats notes
+using the bundled templates. To use OpenCode formatter agents, set
+`MEETING_FORMATTER=opencode` and install the agent definitions on the
+OpenCode host as described in the [formatter guide](lib/meetingPipeline/opencode/README.md).
+If OpenCode formatting fails, the meeting model uses the bundled template
+and leaves entity updates empty.
+
+Validated action items can create proposed task notes. A deadline such as
+“early March” stays in the task text until there is a specific date to schedule.
+Large uploads use chunked sessions. Transcription and note generation run in
+separate workers.
 
 ### OpenCode frame (optional)
 
@@ -195,6 +205,30 @@ If you run a gbrain-style indexer over the same vault, set
 `GBRAIN_SYNC_HOOK_URL` and every dashboard write-back will trigger a re-sync.
 No-op when unset.
 
+## Chat workspace
+
+In **Chat → Hermes**, type `/` to browse the current profile’s skill and plugin
+commands. Use `/skills [search]` and `/plugins [search]` to list commands.
+Use `/mcp status [server]`, `/mcp tools <server>`, or `/mcp use <server> <request>`
+to inspect and use configured MCP servers. Use `//` to send a literal leading slash.
+Commands require an idle composer without staged files. During a reply, use
+**Queue next**, **Steer current**, or **Stop**. Change models with the picker
+or `/model <model ID> [--provider <provider>]`. A switch accepted during a
+reply takes effect on the next turn. Check the transcript before resending an
+uncertain submission.
+
+The toolbar opens Sessions and Workspace, including Logs. The composer grows
+with the draft and adapts to smaller screens. Vault Markdown paths in Hermes
+replies open a preview. Exchange paths download files.
+
+## Files
+
+In Exchange, files and folders under `inbox/` and `outputs/` can be renamed or
+moved to an existing directory. A move refuses to overwrite a destination.
+Links to the old path may need updating. Exchange and Vault Browse offer
+**Copy full path**, and file previews remember their width. The Docker image builds the helper
+required for Exchange moves.
+
 ## Development
 
 ```sh
@@ -202,6 +236,7 @@ pnpm install
 pnpm dev        # http://localhost:3000
 pnpm test
 pnpm lint
+pnpm build
 ```
 
 Node 22+, pnpm 10. Set the env vars from `.env.example` first (at minimum

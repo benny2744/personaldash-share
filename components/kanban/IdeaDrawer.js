@@ -63,15 +63,16 @@ export default function IdeaDrawer({ idea, onClose, onIdeaUpdate }) {
   const [metadataOpen, setMetadataOpen] = useState(false);
   const drawerRef = useRef(null);
 
+  const filepath = idea?.note?.filepath;
   useEffect(() => {
-    if (!idea?.note?.filepath) {
+    if (!filepath) {
       setRawContent(null);
       return;
     }
     setLoading(true);
     setError(null);
     setRawContent(null);
-    fetch(`/api/vault/note?path=${encodeURIComponent(idea.note.filepath)}`)
+    fetch(`/api/vault/note?path=${encodeURIComponent(filepath)}`)
       .then((r) => {
         if (!r.ok) throw new Error('Note not found');
         return r.json();
@@ -79,7 +80,7 @@ export default function IdeaDrawer({ idea, onClose, onIdeaUpdate }) {
       .then((data) => setRawContent(data.content || ''))
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
-  }, [idea?.id]);
+  }, [filepath]);
 
   useEffect(() => {
     if (!idea) return;
@@ -219,7 +220,7 @@ export default function IdeaDrawer({ idea, onClose, onIdeaUpdate }) {
           <div className="flex shrink-0 items-center gap-1.5">
             {idea.note?.filepath && (
               <Link
-                href={`/vault?path=${encodeURIComponent(idea.note.filepath)}`}
+                href={`/vault?path=${encodeURIComponent(filepath)}`}
                 className="flex h-9 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-7 md:w-7"
                 title="Open full note"
               >

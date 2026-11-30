@@ -1,5 +1,6 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+@import "./fonts.css";
 @import "tailwindcss";
+@plugin "@tailwindcss/typography" { className: "chat-prose"; }
 
 :root {
   /* Core palette (Fluid Architect) */
@@ -204,6 +205,30 @@ a:hover {
   min-height: 100vh;
 }
 
+/* Fixed frames fill the viewport. 100vh on the shell is taller than the
+   visible 100dvh once a mobile browser shows its own chrome, and body
+   overflow-x:hidden computes overflow-y to auto, so the document would scroll. */
+.app-shell[data-route='chat'],
+.app-shell[data-route='hermes-frame'],
+.app-shell[data-route='opencode-frame'],
+.app-shell[data-route='terminal'] {
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+html:has(.app-shell[data-route='chat']),
+html:has(.app-shell[data-route='hermes-frame']),
+html:has(.app-shell[data-route='opencode-frame']),
+html:has(.app-shell[data-route='terminal']),
+html:has(.app-shell[data-route='chat']) body,
+html:has(.app-shell[data-route='hermes-frame']) body,
+html:has(.app-shell[data-route='opencode-frame']) body,
+html:has(.app-shell[data-route='terminal']) body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 .app-shell[data-sidebar-collapsed="true"] {
   --sidebar-width: var(--sidebar-width-collapsed);
 }
@@ -245,6 +270,56 @@ nav[aria-label="Main navigation"] {
 .app-shell[data-route='opencode-frame'] .app-main,
 .app-shell[data-route='terminal'] .app-main {
   min-height: 100dvh;
+}
+
+.app-shell[data-route='chat'][data-compact-chat] {
+  --header-height: 0px;
+  --chat-viewport-height: 100dvh;
+  --chat-draft-available: calc(var(--chat-viewport-height) * 0.55);
+  height: var(--chat-viewport-height);
+}
+
+.app-shell[data-route='chat'][data-compact-chat] :is(.app-main, .app-content) {
+  height: 100%;
+  min-height: 0;
+}
+
+.chat-composer {
+  padding-bottom: max(0.25rem, env(safe-area-inset-bottom));
+}
+
+.chat-composer-auxiliary {
+  max-height: min(12rem, calc(var(--chat-viewport-height) * 0.23));
+}
+
+.chat-draft {
+  max-height: min(10rem, var(--chat-draft-available));
+}
+
+.chat-draft[data-manual-height] {
+  max-height: var(--chat-draft-available);
+}
+
+.app-shell[data-route='chat'][data-compact-chat][data-chat-keyboard] {
+  --chat-draft-available: calc(var(--chat-viewport-height) * 0.22);
+}
+
+.app-shell[data-chat-keyboard] .chat-composer {
+  padding-bottom: 0.25rem;
+}
+
+.app-shell[data-chat-keyboard] .chat-composer-grip {
+  display: none;
+}
+
+@media (max-width: 767px), (max-height: 480px) {
+  .app-shell[data-route='chat'][data-compact-chat] {
+    --chat-draft-available: calc(var(--chat-viewport-height) * 0.22);
+  }
+
+  .chat-composer-grip {
+    display: none;
+  }
 }
 
 .page-header {
@@ -509,3 +584,40 @@ html {
   min-height: 0;
   padding: 0;
 }
+
+/* Chat text only: ordinary messages preserve their original newlines. */
+.chat-plain, .chat-markdown {
+  font-family: 'Nunito', 'Source Han Sans CN', var(--font-sans);
+  line-height: 1.5;
+}
+textarea.chat-plain { line-height: 1.15; }
+
+/* Standalone Markdown bodies only, not drawer chrome or editable editors. */
+.markdown-preview {
+  font-family: 'Newsreader', 'Zhuque Fangsong Preview', Georgia, serif;
+  font-size: 18px;
+}
+.markdown-preview h1 { font-size: 2em; }
+.markdown-preview h2 { font-size: 1.5em; }
+.markdown-preview h3 { font-size: 1.25em; }
+.markdown-preview h4 { font-size: 1.125em; }
+.markdown-preview h5, .markdown-preview h6 { font-size: 1em; font-weight: 700; }
+.milkdown-preview .milkdown .ProseMirror {
+  --crepe-font-default: 'Newsreader', 'Zhuque Fangsong Preview', Georgia, serif;
+  --crepe-font-title: 'Newsreader', 'Zhuque Fangsong Preview', Georgia, serif;
+  --crepe-font-code: var(--font-mono);
+  font-family: var(--crepe-font-default);
+  font-size: 18px;
+}
+.milkdown-preview .milkdown .ProseMirror p { font-size: 18px; }
+
+.chat-markdown > * { margin-top: 0; margin-bottom: 0; }
+.chat-markdown > * + * { margin-top: 1.6875rem; }
+.chat-markdown blockquote > :first-child { margin-top: 0; }
+.chat-markdown blockquote > :last-child { margin-bottom: 0; }
+.chat-markdown :is(h1, h2, h3, h4) { line-height: 1.3; }
+.chat-markdown h1 { font-size: 1.25em; }
+.chat-markdown h2 { font-size: 1.15em; }
+.chat-markdown h3 { font-size: 1.075em; }
+.chat-markdown h4 { font-size: 1em; }
+.chat-markdown :is(pre, code) { font-family: var(--font-mono); }

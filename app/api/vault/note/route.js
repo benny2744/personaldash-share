@@ -1,36 +1,22 @@
 import { NextResponse } from 'next/server';
-import { readNote, writeNote, fileExists, hashContent } from '@/lib/vault';
-import { triggerGbrainSync } from '@/lib/gbrainSync';
+import { readNote, webVaultPath, fileExists, hashContent } from '@/lib/vault';
+import { saveEditorNote } from '@/lib/syncWorker';
 import prisma from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 
-function normalizeVaultPath(value) {
-  if (!value) return '';
-  return value.replace(/\\/g, '/').replace(/^\/+/, '');
-}
-
-function isSecretPath(path) {
-  return path === 'Secrets' || path.startsWith('Secrets/');
-}
-
-function isProtectedWritePath(path) {
-  return (
-    isSecretPath(path) ||
-    path.startsWith('sources/') ||
-    path.startsWith('concepts/')
-  );
-}
-
 export async function GET(request) {
   const { searchParams } = new URL(request.url);
-  const path = normalizeVaultPath(searchParams.get('path'));
+  const input = searchParams.get('path');
+  let path;
 
-  if (!path) {
+  if (!input) {
     return NextResponse.json({ error: 'Missing path parameter' }, { status: 400 });
   }
 
-  if (isSecretPath(path)) {
+  try {
+    path = await webVaultPath(input);
+  } catch {
     return NextResponse.json({ error: 'Forbidden path' }, { status: 403 });
   }
 
@@ -56,8 +42,7 @@ export async function GET(request) {
       // Just ignore db errors for simple note reading
     }
 
-    // Content hash of the returned body — metadata changes never alter it, so
-    // clients can revalidate cheaply without re-downloading unchanged files.
+    // Full-file revision for revalidation and conditional replacement.
     return NextResponse.json({ content, syncState, contentHash: hashContent(content) });
   } catch (error) {
     console.error(`Error reading vault note ${path}:`, error);
@@ -67,13 +52,16 @@ export async function GET(request) {
 
 export async function PUT(request) {
   const { searchParams } = new URL(request.url);
-  const path = normalizeVaultPath(searchParams.get('path'));
+  const input = searchParams.get('path');
+  let path;
 
-  if (!path) {
+  if (!input) {
     return NextResponse.json({ error: 'Missing path parameter' }, { status: 400 });
   }
 
-  if (isProtectedWritePath(path)) {
+  try {
+    path = await webVaultPath(input, { writable: true });
+  } catch {
     return NextResponse.json({ error: 'This vault path is protected from web UI writes' }, { status: 403 });
   }
 
@@ -84,50 +72,27 @@ export async function PUT(request) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const { content } = body;
-  if (typeof content !== 'string') {
-    return NextResponse.json({ error: 'Missing string content field' }, { status: 400 });
+  const bodyEdit = typeof body?.markdown === 'string' && typeof body?.baseBody === 'string';
+  if (!bodyEdit && typeof body?.content !== 'string') {
+    return NextResponse.json({ error: 'Missing note content' }, { status: 400 });
   }
 
   try {
-    // 1. Write file to disk
-    await writeNote(path, content);
-    triggerGbrainSync('vault-note-save');
-    
-    // 2. Update DB sync state to prevent indexer loop
-    try {
-      const newHash = hashContent(content);
-      const noteRecord = await prisma.note.findUnique({ where: { filepath: path } });
-      
-      if (noteRecord) {
-         await prisma.syncState.upsert({
-           where: { noteId: noteRecord.id },
-           create: {
-             noteId: noteRecord.id,
-             lastSeenHash: newHash,
-             lastWrittenHash: newHash,
-             syncStatus: 'clean',
-           },
-           update: {
-             lastSeenHash: newHash,
-             lastWrittenHash: newHash,
-             syncStatus: 'clean',
-             lastError: null,
-           }
-         });
-         
-         await prisma.note.update({
-           where: { id: noteRecord.id },
-           data: { fileHash: newHash },
-         });
-      }
-    } catch (dbErr) {
-       console.warn('Could not update DB after note write:', dbErr);
+    const saved = await saveEditorNote(path, bodyEdit
+      ? { markdown: body.markdown, baseBody: body.baseBody }
+      : { content: body.content, baseHash: body.baseHash || request.headers.get('if-match')?.replace(/^"|"$/g, '') });
+    if (saved.preconditionRequired) {
+      return NextResponse.json({ error: 'Supply the contentHash from GET as baseHash to replace an existing note.' }, { status: 428 });
     }
-
-    return NextResponse.json({ success: true });
+    if (saved.conflict) {
+      return NextResponse.json({ error: 'The note changed on disk. Copy your draft before reloading.' }, { status: 409 });
+    }
+    // The watcher must index the new content before marking its hash clean.
+    return NextResponse.json({ success: true, ...saved });
   } catch (error) {
-    console.error(`Error writing vault note ${path}:`, error);
+    if (['EEXIST', 'ESTALE'].includes(error.code)) return NextResponse.json({ error: 'Note changed while saving' }, { status: 409 });
+    if (error.code === 'ENOENT') return NextResponse.json({ error: 'Note no longer exists' }, { status: 404 });
+    console.error('Error saving vault note:', error);
     return NextResponse.json({ error: 'Failed to write note' }, { status: 500 });
   }
 }

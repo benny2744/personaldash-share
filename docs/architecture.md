@@ -2,7 +2,7 @@
 
 ## System Design
 
-PersonalDash is a Next.js web application that provides a premium dashboard over a folder of Markdown notes stored on the local filesystem. It uses Postgres as a derived query-optimized index.
+WorkDash is a Next.js dashboard over a filesystem-backed Markdown vault. PostgreSQL stores both the vault index and application-owned records.
 
 ### Data Flow
 
@@ -31,11 +31,23 @@ API routes validate against `lib/domain.js` constants; UI drawers import the sam
 
 ### Key Invariants
 
-1. Markdown is the source of truth — Postgres is a derived projection
+1. For vault-backed notes, Markdown owns the content and Postgres holds the queryable projection
 2. Frontmatter is canonical for task, idea, and meeting metadata; task relationship wikilinks are mirrored into `## Related` in the body for graph extraction
 3. Write-back modifies only the requested frontmatter keys and, for task relations, their managed bullets in `## Related`; unrelated body content is preserved
 4. The indexer and sync worker use hash comparison for loop prevention
 5. **Prisma `@db.Date` fields serialize as UTC-midnight Date objects** — always use `toDateStr()` or `parseDateLocal()` to extract the local calendar date; never use `toISOString().split('T')[0]` on Prisma Date values
+
+### Data ownership and recovery
+
+Use the owning store when restoring each kind of record.
+
+| Record | Authority | Recovery contract |
+| --- | --- | --- |
+| Vault-backed notes and metadata | Markdown | Preserve unrelated frontmatter and body edits during write-back. |
+| Vault index and retrieval index | Independently derived from Markdown | Verify the vault mount and inputs before a rebuild or prune. An incomplete scan can make existing notes appear deleted. |
+| Local calendar events, settings, push subscriptions and chat pins | PostgreSQL | Restore these records from a database backup. Reindexing the vault cannot recreate them. |
+| Meeting uploads | Object storage for audio, PostgreSQL for upload and job state | Reconcile the job, cancellation state and stored objects together when recovering or cleaning up an in-flight submission. |
+| Chat history | The owning Hermes session | Browser storage caches confirmed history. Reopen the session from its REST snapshot. |
 
 ### Date handling pattern
 
@@ -196,7 +208,7 @@ API write guardrails additionally reject PUT/PATCH to `sources/**` (immutable), 
 
 - Meetings are extracted from canonical frontmatter keys:
   - `Date`, `Type`, `Attendees`, `Project`, `Area`, `Action Items`, `Decisions`, `Notes`, `tags`
-- Supported `Type` values are `Leadership`, `Hiring`, `Admissions`, `Curriculum`, `Program Ops`, `Student Mentoring`, `Partnership`, and `Parent Comms`
+- New meeting notes use `Type: meeting`. The meeting category is stored in `Subtype`. The shared build takes its category list from `MEETING_TYPES`.
 - Meeting write-back maps API fields to the same keys:
   - `meetingDate` → `Date`
   - `meetingType` → `Type`
@@ -272,19 +284,15 @@ Web UI ──POST multipart──▶ /api/meetings/process
                               │
                               ├─▶ S3 (temporary audio object)
                               ├─▶ meeting_jobs row (status=queued)
-                              └─▶ DB-backed worker claims queued jobs
-                                      │
-                                      ▼
-                              runMeetingJob (one at a time)
-                                      │
-                    ┌─────────────────┼─────────────────┐
-                    ▼                 ▼                 ▼
-              Qwen ASR          summarize/format      task notes
-           (presigned URL)   code OR opencode agent   tasks/*.md
-                    │                 │                 │
-                    └────────┬────────┴────────┬────────┘
-                             ▼                 ▼
-                      assemble + write meeting note
+                              └─▶ ASR worker (one meeting at a time)
+                                    Qwen ASR via presigned URL
+                                              │
+                                              ▼
+                                    Save raw transcript in Postgres
+                                              │
+                                              ▼
+                                    Note worker (one meeting at a time)
+                                    Clean, summarize, assemble, write
                              │
                              ▼
                 meetings/YYYY-MM-DD Type Topic.md
@@ -297,9 +305,9 @@ Web UI ──POST multipart──▶ /api/meetings/process
                                     EntitySuggestion inbox
 ```
 
-Consecutive uploads are **not** processed in parallel. A startup worker in `lib/meetingPipeline/job.js` periodically claims the oldest `queued` job from Postgres and runs it to completion before claiming the next one. Queue state and cancellation are durable in `meeting_jobs`, so restarts do not lose pending work.
+The workers run independently in a single app instance. The ASR worker atomically saves the raw transcript and queues the job for notes, then can begin the next recording while the note worker cleans and writes the previous one. Retries and restarts use a saved transcript when available, otherwise they can resume polling a saved ASR task ID.
 
-When `MEETING_FORMATTER=opencode`, the summarize/format stage routes to a **per-type opencode agent** over HTTP (`lib/meetingPipeline/formatAgent.js`). The agent returns a JSON contract that `runPass4Assemble` renders into the note body. On failure or invalid JSON, the pipeline **falls back automatically** to the deterministic code summary passes (`runPass2Zh` / `runPass3En`). Each opencode run creates a persistent, titled session; `MeetingJob.opencodeSessionId` and `opencodeShareUrl` are stored for inspection in the opencode web UI.
+When `MEETING_FORMATTER=opencode`, the summarize/format stage routes to a **per-type opencode agent** over HTTP (`lib/meetingPipeline/formatAgent.js`). The agent returns a JSON contract that `runPass4Assemble` renders into the note body. On failure or invalid JSON, the pipeline **falls back automatically** to `runDirectFormatter`, which loads the bundled template, collects evidence in chunks for long transcripts, validates the structured analysis, and leaves entity updates empty. Each opencode run creates a persistent, titled session; `MeetingJob.opencodeSessionId` and `opencodeShareUrl` are stored for inspection in the opencode web UI.
 
 After a note is written and indexed, an optional **link-lint worker** (`lib/meetingPipeline/linker.js`) resolves entity mentions against People/Projects/Areas notes (exact matches applied via write-back; fuzzy/unresolved items persisted as `EntitySuggestion` rows for the Link Review inbox on `/meetings`).
 
@@ -308,15 +316,16 @@ After a note is written and indexed, an optional **link-lint worker** (`lib/meet
 | Step         | Action                                                                                                                                                                                                                                                                                          |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `upload`     | Receive audio, store in S3, create `MeetingJob`                                                                                                                                                                                                                                                 |
-| `queued`     | Waiting in the serial worker queue (upload complete, processing not started)                                                                                                                                                                                                                    |
+| `queued`     | Waiting for transcription or recovery to start |
+| `notes_queued` | Transcription saved; waiting for note generation |
 | `transcode`  | Audio files larger than `MEETING_ASR_TRANSCODE_THRESHOLD` are transcoded to low-bitrate mono MP3 with ffmpeg (temp-file download for full format detection); originals are kept until ASR succeeds, then deleted                                                                                |
 | `asr`        | DashScope async transcription via presigned URL                                                                                                                                                                                                                                                 |
 | `clean`      | LLM pass 1: metadata extraction + verbatim transcript cleanup (chunked when transcript > 2.5k chars; substeps like `clean_metadata`, `clean_chunk_N_of_M`)                                                                                                                                      |
-| `format`     | **opencode only:** per-type format agent returns JSON contract (`summary_en`, `summary_zh`, `action_items`, `decisions`, `frontmatter_extra`); falls back to code passes on failure                                                                                                             |
-| `summary_zh` | LLM pass 2: Chinese summary (code path only; skipped when opencode contract provides `summary_zh`)                                                                                                                                                                                              |
-| `summary_en` | LLM pass 3: English summary (code path only; skipped when opencode contract provides `summary_en`)                                                                                                                                                                                              |
-| `tasks`      | Parse action items from contract or English summary; LLM maps each to title/people/when; classify Context + inherit project Area; write `tasks/*.md` with `Status: Proposed` and wiki-link back to the meeting (`lib/meetingPipeline/tasks.js`)                                                                                          |
-| `assemble`   | Pass 4: combine meeting frontmatter + body. **Code path:** fixed layout (Context, Agenda, Decisions, Action Items, Notes, 中文总结). **Opencode path:** type-specific `summary_en` rendered verbatim + deterministic Attendees / 中文总结 / Transcript blocks (`lib/meetingPipeline/passes.js`) |
+| `format` | The OpenCode agent returns a structured meeting analysis. A formatter failure activates the direct-model path. |
+| `summary_zh` | Translate the canonical English summary when a Chinese summary is needed. |
+| `summary_en` | The direct-model path builds the English summary and structured analysis with the bundled meeting template. |
+| `tasks` | Convert structured assignments and commitments into proposed tasks. Preserve spoken time windows and leave the scheduled date empty when no single day is established. |
+| `assemble` | Render the type-specific English summary, Chinese translation, attendee list, and cleaned transcript with the meeting frontmatter. |
 | `write`      | Write meeting note to `meetings/` with collision-safe filename                                                                                                                                                                                                                                  |
 | `done`       | Delete S3 audio object, set `outputPath` on job; enqueue link-lint pass when linker is enabled                                                                                                                                                                                                  |
 
@@ -335,7 +344,7 @@ Actions can create stub People/Projects/Areas notes, map a mention to an existin
 - `POST /api/meetings/process` — upload audio (`audio` form field), returns `202` with job record. Used for submissions under `MEETING_UPLOAD_CHUNK_THRESHOLD`.
 - `GET /api/meetings/process?active=1` — list in-flight and recently finished jobs (UI polls every 4s)
 - `GET /api/meetings/jobs/[id]` — single job status
-- `PATCH /api/meetings/jobs/[id]` — cancel an active job (`{ "status": "cancelled" }`) or requeue a failed/cancelled job whose audio is still in S3 (`{ "status": "queued" }`)
+- `PATCH /api/meetings/jobs/[id]` — cancel an active job (`{ "status": "cancelled" }`) or requeue a failed/cancelled job with a usable transcript or audio (`{ "status": "queued" }`)
 
 **Autochunking upload routes** (submissions ≥ chunk threshold; each HTTP request stays ≤ `MEETING_AUDIO_CHUNK_SIZE` to fit under the Cloudflare Tunnel ~100 MB ceiling, reassembled via S3 multipart):
 
@@ -360,9 +369,9 @@ In-progress pipeline jobs can be cancelled via the UI cancel button or `PATCH /a
 
 1. `PATCH` calls `cancelMeetingJob(id)` to set `status='cancelled'` in Postgres.
 2. The pipeline checks the durable job status before each major step and inside the ASR poll loop.
-3. On cancellation, the job is marked `cancelled` with the current step preserved; S3 audio is retained for retry until orphan cleanup after the 24-hour grace window.
+3. The stored job status and step both become `cancelled`. Cleanup protects referenced S3 audio for the 24-hour retry window.
 
-Failed or cancelled jobs can be retried with `PATCH /api/meetings/jobs/[id]` and `{ "status": "queued" }` (`requeueMeetingJob`), provided their audio is still in S3. To keep retry possible after a container restart, the startup orphan-audio GC (`sweepOrphanAudio` in `lib/meetingPipeline/startup.js`) protects audio referenced by jobs that failed or were cancelled within the last 24 hours (`listRecentlyFinishedAudioKeys`), matching the grace window used by the daily orphan sweeper.
+Failed or cancelled jobs can be retried with `PATCH /api/meetings/jobs/[id]` and `{ "status": "queued" }` (`requeueMeetingJob`), when a usable saved transcript or audio is available. To keep retry possible after a container restart, the startup orphan-audio GC (`sweepOrphanAudio` in `lib/meetingPipeline/startup.js`) protects audio referenced by jobs that failed or were cancelled within the last 24 hours (`listRecentlyFinishedAudioKeys`), matching the grace window used by the daily orphan sweeper.
 
 ### Configuration (`lib/config.js`)
 
@@ -370,7 +379,7 @@ Failed or cancelled jobs can be retried with `PATCH /api/meetings/jobs/[id]` and
 | ------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `MEETING_AUDIO_MAX_BYTES`                         | `524288000` (500 MB)                                 | Whole-submission upload cap (Σ audio + supplementary)                                                                    |
 | `MEETING_AUDIO_CHUNK_SIZE`                        | `52428800` (50 MB)                                   | S3 multipart part size for autochunked uploads                                                                           |
-| `MEETING_UPLOAD_CHUNK_THRESHOLD`                  | `94371840` (90 MB)                                   | Submission-total size that triggers the chunked flow                                                                     |
+| `MEETING_UPLOAD_CHUNK_THRESHOLD`                  | `41943040` (40 MiB)                                  | Submission-total size that triggers the chunked flow. Single-POST multipart bodies above this are rejected before they are buffered. |
 | `MEETING_UPLOAD_TTL_MS`                           | `3600000` (1 h)                                      | Inactivity TTL before an in-flight upload is considered abandoned                                                        |
 | `MEETING_ASR_TRANSCODE_THRESHOLD`                 | `52428800` (50 MB)                                   | Audio files larger than this are transcoded to MP3 before ASR (`0` disables)                                             |
 | `MEETING_ASR_TRANSCODE_BITRATE`                   | `32`                                                 | Target MP3 bitrate in kbps for ASR transcoding (mono, 16 kHz)                                                            |
@@ -388,7 +397,7 @@ Failed or cancelled jobs can be retried with `PATCH /api/meetings/jobs/[id]` and
 | `MIMO_BASE_URL`                                   | `https://token-plan-cn.xiaomimimo.com/v1`            | MiMo OpenAI-compatible base URL                                                                                          |
 | `MIMO_MODEL`                                      | `mimo-v2.5-pro`                                      | Default MiMo model when `MEETING_LLM_PROVIDER=mimo` and `MEETING_LLM_MODEL` is unset                                     |
 | `ZAI_API_KEY` / `ZAI_BASE_URL` / `ZAI_MODEL`      | —                                                    | Z.ai fallback provider                                                                                                   |
-| `MEETING_FORMATTER`                               | `code`                                               | Summarize/format engine: `code` (deterministic LLM passes) or `opencode` (per-type agents over HTTP, with code fallback) |
+| `MEETING_FORMATTER`                               | `code`                                               | Summarize/format engine: `code` (direct model with bundled templates) or `opencode` (per-type agents over HTTP, with code fallback) |
 | `OPENCODE_SERVER_URL`                             | —                                                    | opencode HTTP base URL (container default `http://host.docker.internal:4096` via bridge forwarder)                       |
 | `OPENCODE_SERVER_USERNAME`                        | `opencode`                                           | HTTP Basic auth username when password is set                                                                            |
 | `OPENCODE_SERVER_PASSWORD`                        | —                                                    | HTTP Basic auth password; omit for passwordless local server                                                             |
@@ -430,11 +439,11 @@ Upload progress uses XHR `upload.onprogress` in `MeetingUploader` (percent, byte
 
 ### Startup recovery
 
-On boot (`instrumentation.js`), `recoverMeetingJobs()` marks stale queued jobs as failed and deletes orphan S3 audio objects whose jobs are no longer active.
+On boot (`instrumentation.js`), `recoverMeetingJobs()` attempts to salvage eligible OpenCode sessions, requeues recoverable interrupted processing jobs and eligible transient failures, and marks remaining interrupted processing jobs failed. It then sweeps orphan audio while protecting active and recently failed or cancelled jobs, and starts the workers and sweepers. Queued jobs remain available to the workers.
 
 ## Progressive Web App (PWA)
 
-PersonalDash is a PWA with offline support and push notifications.
+WorkDash is a PWA with offline support and push notifications.
 
 ### Service Worker (`sw/service-worker.js`)
 

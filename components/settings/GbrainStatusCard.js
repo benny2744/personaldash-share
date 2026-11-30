@@ -35,6 +35,13 @@ const INTEGRITY_TONE = {
   fail: 'var(--error)',
 };
 
+const SYNC_CHECK = {
+  ok: { label: 'Clear', tone: 'var(--status-active)' },
+  warn: { label: 'Needs attention', tone: 'var(--status-todo)' },
+  fail: { label: 'Failed', tone: 'var(--error)' },
+  unknown: { label: 'Unavailable', tone: 'var(--status-todo)' },
+};
+
 function Field({ label, value, tone, mono }) {
   return (
     <div className="flex items-center justify-between gap-3 border-b border-[var(--border-color)] py-1.5 last:border-b-0">
@@ -54,6 +61,9 @@ export default function GbrainStatusCard() {
   const [health, setHealth] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+
+  const syncCheck = health?.syncCheck;
+  const currentSync = SYNC_CHECK[syncCheck?.status] || SYNC_CHECK.unknown;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -183,7 +193,15 @@ export default function GbrainStatusCard() {
                   tone={health.invariant.stale ? 'var(--status-todo)' : undefined}
                 />
                 <Field label="Files verified" value={formatTokens(health.invariant.fileCount)} />
-                <Field label="Sync failures" value={String(health.syncFailures)} tone={health.syncFailures > 0 ? 'var(--error)' : undefined} />
+                <Field
+                  label="Current sync check"
+                  value={currentSync.label}
+                  tone={currentSync.tone}
+                />
+                {syncCheck?.checkedAt ? (
+                  <Field label="Last sync check" value={new Date(syncCheck.checkedAt * 1000).toLocaleString()} />
+                ) : null}
+                <Field label="Sync failure records" value={health.syncFailureRecords ?? health.syncFailures ?? '—'} />
                 <Field
                   label="Vault sync queue"
                   value={health.syncQueue ? `${health.syncQueue.pending} pending${health.syncQueue.isPaused ? ' (paused)' : ''}` : '—'}

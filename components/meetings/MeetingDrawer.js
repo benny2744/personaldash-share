@@ -4,7 +4,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
 import matter from 'gray-matter';
-import { ArrowUpRight, CalendarDays, ChevronDown, Users, X } from 'lucide-react';
+import {
+  ArrowUpRight,
+  CalendarDays,
+  ChevronDown,
+  Users,
+  X,
+} from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Input } from '@/components/ui/input';
@@ -12,6 +18,11 @@ import { Select } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import {
+  PreviewSizeControl,
+  SIZE_CLASSES,
+  usePreviewSize,
+} from '@/components/files/PreviewSizeControl';
 import { MEETING_TYPES } from '@/lib/domain';
 import {
   parseCsv,
@@ -61,6 +72,7 @@ export default function MeetingDrawer({
   const [calendarError, setCalendarError] = useState(null);
   const [calendarLinkPending, setCalendarLinkPending] = useState(false);
   const drawerRef = useRef(null);
+  const [size, changeSize] = usePreviewSize();
   const hasKnownMeetingType = MEETING_TYPES.includes(metadataForm.meetingType);
 
   useEffect(() => {
@@ -236,7 +248,8 @@ export default function MeetingDrawer({
         aria-modal="true"
         aria-label={meeting.title}
         className={cn(
-          'fixed inset-y-0 right-0 z-50 flex w-full sm:max-w-[40vw] flex-col',
+          'fixed inset-y-0 right-0 z-50 flex w-full flex-col',
+          SIZE_CLASSES[size],
           'glass-panel rounded-l-xl',
           'shadow-[-20px_0_60px_rgba(44,52,55,0.12)]',
           'outline-none',
@@ -255,6 +268,7 @@ export default function MeetingDrawer({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            <PreviewSizeControl size={size} changeSize={changeSize} />
             {meeting.note?.filepath && (
               <Link
                 href={`/vault?path=${encodeURIComponent(meeting.note.filepath)}`}
@@ -494,7 +508,9 @@ export default function MeetingDrawer({
                             minute: '2-digit',
                           },
                         )}
-                      {meeting.calendarEventSource === 'local' ? ' · Agent' : ''}
+                      {meeting.calendarEventSource === 'local'
+                        ? ' · Agent'
+                        : ''}
                       {linkedOnCalendar === false
                         ? ' · no longer on calendar'
                         : ''}
@@ -522,7 +538,9 @@ export default function MeetingDrawer({
                     </p>
                   )}
                   {calendarError && (
-                    <p className="text-xs text-[var(--error)]">{calendarError}</p>
+                    <p className="text-xs text-[var(--error)]">
+                      {calendarError}
+                    </p>
                   )}
                   {!calendarLoading && !calendarError && (
                     <>

@@ -8,7 +8,7 @@ export const dynamic = 'force-dynamic';
 
 /**
  * GET /api/gbrain/status — gbrain integration health for the dashboard.
- * Proxies the host trigger service GET :9103/status (jobs, sync failures,
+ * Proxies the host trigger service GET :9103/status (jobs, cached sync check,
  * stats, last dream run, write_through) and adds the app-side indexer and
  * vault sync-queue state. Never throws; degrades per-section.
  */

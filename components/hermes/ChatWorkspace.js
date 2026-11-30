@@ -15,6 +15,7 @@ import {
   PanelRightOpen,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { NavigationButtons } from '@/components/layout/Header';
 import { TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   DEFAULT_PANEL_STATE,
@@ -22,14 +23,18 @@ import {
   savePanelState,
 } from '@/lib/hermes/panelState';
 import DingTalkClient from '@/components/dingtalk/DingTalkClient';
-import ActivityDock from './ActivityDock';
 import Composer from './Composer';
 import PromptDialogs from './PromptDialogs';
+import ModelSwitchDialog from './ModelSwitchDialog';
 import SessionSidebar from './SessionSidebar';
 import Transcript from './Transcript';
 import WorkspacePanel from './WorkspacePanel';
+import { selectDisplayStatus, selectStatusDetail, formatChatTitle, createTitleOwner } from '@/lib/hermes/displayStatus';
+import { useHermesTaskStatus } from '@/hooks/useHermesTaskStatus';
+import { nativeActivityStatus } from '@/lib/hermes/nativeActivity';
+import { sessionTaskStatus } from '@/lib/hermes/taskStatusProjection';
 
-export default function ChatWorkspace({ chat, isOnline }) {
+export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], labMode = false }) {
   const searchParams = useSearchParams();
   const initialChatMode = searchParams.get('chatMode');
   const initialDingTalkConversationId = searchParams.get('c');
@@ -91,9 +96,117 @@ export default function ChatWorkspace({ chat, isOnline }) {
         (showSessions ? panels.sessionsWidth + dividerWidth : 0);
   const showWorkspace = canDockWorkspace && panels.workspaceOpen;
   const chatMode = panels.chatMode || 'hermes';
+  const statusPartition = statusPartitions.find((item) => item.uiProfile === (chat.profile || ''));
+  const taskStatus = useHermesTaskStatus(statusPartition, chat.state.taskStatusFences);
+  const activeSessionKey = chat.state.storedSessionId || chat.state.liveSessionId;
+  // Live roster evidence for the opened session (subagent/background counts).
+  const nativeRow = chat.nativeActivity?.[activeSessionKey] ||
+    chat.nativeActivity?.[chat.state.liveSessionId] || null;
+  const displayStatus = selectDisplayStatus(
+    chat.state,
+    sessionTaskStatus(taskStatus, activeSessionKey),
+    nativeActivityStatus(nativeRow),
+  );
+  const titleOwner = useRef(null);
+  useEffect(() => {
+    if (!hydrated || chatMode !== 'hermes') return;
+    const owner = createTitleOwner(document);
+    titleOwner.current = owner;
+    return () => { owner.restore(); titleOwner.current = null; };
+  }, [hydrated, chatMode]);
+  useEffect(() => {
+    titleOwner.current?.update(formatChatTitle(displayStatus.label, chat.state.title));
+  }, [hydrated, chatMode, displayStatus.label, chat.state.title]);
+
+  const detailActive = chat.state.connectionState === 'open' && !chat.state.statusUncertain &&
+    Boolean(chat.state.runStatus) && (chat.state.runStatus?.kind === 'compacting' ||
+      (chat.state.runStatus?.kind === 'working' && chat.state.running));
+  const [detailNow, setDetailNow] = useState(0);
+  useEffect(() => {
+    if (!detailActive) return;
+    const timer = setInterval(() => setDetailNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [detailActive]);
+  const detail = [
+    selectStatusDetail(chat.state, detailNow || chat.state.runStatus?.startedAt),
+    displayStatus.detail,
+  ].filter(Boolean).join(' · ');
 
   const setChatMode = (chatMode) =>
     setPanels((current) => ({ ...current, chatMode }));
+
+  const toolbar = (
+    <header
+      aria-label="Chat controls"
+      data-layout="chat-toolbar"
+      className="flex shrink-0 flex-wrap items-center gap-x-1 border-b border-[var(--border)] bg-[var(--surface-container-low)] px-1 sm:px-2"
+    >
+      <NavigationButtons compact />
+      <TabsList className="h-9 shrink-0 rounded-none bg-transparent p-0">
+        <TabsTrigger className="h-8 px-1.5 sm:px-3" active={chatMode === 'hermes'} aria-pressed={chatMode === 'hermes'} onClick={() => setChatMode('hermes')}>
+          Hermes
+        </TabsTrigger>
+        <TabsTrigger className="h-8 px-1.5 sm:px-3" active={chatMode === 'dingtalk'} aria-pressed={chatMode === 'dingtalk'} onClick={() => setChatMode('dingtalk')}>
+          DingTalk
+        </TabsTrigger>
+      </TabsList>
+      {chatMode === 'hermes' ? (
+        <div className="flex shrink-0 items-center">
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-9 shrink-0 gap-1 px-2 sm:px-3"
+            aria-label="Sessions"
+            title="Sessions"
+            onClick={() => {
+              if (!canDockSessions) {
+                setMobileSessionsOpen(true);
+              } else {
+                setPanels((current) => ({
+                  ...current,
+                  sessionsOpen: !current.sessionsOpen,
+                }));
+              }
+            }}
+          >
+            {showSessions ? (
+              <PanelLeftClose size={16} />
+            ) : (
+              <PanelLeftOpen size={16} />
+            )}
+            <span className="hidden sm:inline">Sessions</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-9 shrink-0 gap-1 px-2 sm:px-3"
+            aria-label="Workspace"
+            title="Workspace"
+            onClick={() => {
+              if (!canDockWorkspace) {
+                setMobileWorkspaceOpen(true);
+              } else {
+                setPanels((current) => ({
+                  ...current,
+                  workspaceOpen: !current.workspaceOpen,
+                }));
+              }
+            }}
+          >
+            {showWorkspace ? (
+              <PanelRightClose size={16} />
+            ) : (
+              <PanelRightOpen size={16} />
+            )}
+            <span className="hidden sm:inline">Workspace</span>
+          </Button>
+        </div>
+      ) : null}
+      {labMode ? (
+        <span className="ml-auto shrink-0 px-1 text-xs font-semibold text-[var(--primary)]" title="Synthetic data">LAB</span>
+      ) : null}
+    </header>
+  );
 
 
   if (hydrated && chatMode === 'dingtalk') {
@@ -103,22 +216,7 @@ export default function ChatWorkspace({ chat, isOnline }) {
         data-layout="chat-frame"
         className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--background)]"
       >
-        <div
-          data-layout="chat-toolbar"
-          className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border)] bg-[var(--surface-container-low)]/80 px-3 py-2 backdrop-blur-xl"
-        >
-          <TabsList>
-            <TabsTrigger onClick={() => setChatMode('hermes')}>
-              Hermes
-            </TabsTrigger>
-            <TabsTrigger active onClick={() => setChatMode('dingtalk')}>
-              DingTalk
-            </TabsTrigger>
-          </TabsList>
-          <div className="ml-auto shrink-0 text-xs text-[var(--text-muted)]">
-            {isOnline ? 'Online' : 'Offline'}
-          </div>
-        </div>
+        {toolbar}
         <DingTalkClient
           sidebarWidth={panels.sessionsWidth}
           initialActiveId={initialDingTalkConversationId}
@@ -135,81 +233,22 @@ export default function ChatWorkspace({ chat, isOnline }) {
       data-layout="chat-frame"
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--background)]"
     >
-      <div
-        data-layout="chat-toolbar"
-        className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border)] bg-[var(--surface-container-low)]/80 px-3 py-2 backdrop-blur-xl"
-      >
-        <TabsList>
-          <TabsTrigger active onClick={() => setChatMode('hermes')}>
-            Hermes
-          </TabsTrigger>
-          <TabsTrigger onClick={() => setChatMode('dingtalk')}>
-            DingTalk
-          </TabsTrigger>
-        </TabsList>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="shrink-0 px-2 sm:px-3"
-          aria-label="Sessions"
-          title="Sessions"
-          onClick={() => {
-            if (!canDockSessions) {
-              setMobileSessionsOpen(true);
-            } else {
-              setPanels((current) => ({
-                ...current,
-                sessionsOpen: !current.sessionsOpen,
-              }));
-            }
-          }}
-        >
-          {showSessions ? (
-            <PanelLeftClose size={16} />
-          ) : (
-            <PanelLeftOpen size={16} />
-          )}
-          <span className="hidden sm:inline">Sessions</span>
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="shrink-0 px-2 sm:px-3"
-          aria-label="Workspace"
-          title="Workspace"
-          onClick={() => {
-            if (!canDockWorkspace) {
-              setMobileWorkspaceOpen(true);
-            } else {
-              setPanels((current) => ({
-                ...current,
-                workspaceOpen: !current.workspaceOpen,
-              }));
-            }
-          }}
-        >
-          {showWorkspace ? (
-            <PanelRightClose size={16} />
-          ) : (
-            <PanelRightOpen size={16} />
-          )}
-          <span className="hidden sm:inline">Workspace</span>
-        </Button>
-        <div className="ml-auto shrink-0 text-xs text-[var(--text-muted)]">
-          {isOnline ? 'Online' : 'Offline'}
-        </div>
-      </div>
+      {toolbar}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {showSessions ? (
           <>
             <SessionSidebar
+              taskStatus={taskStatus}
+              nativeActivity={chat.nativeActivity}
               className="shrink-0"
               style={{ width: panels.sessionsWidth }}
               sessions={chat.sessions}
               loading={chat.sessionsLoading}
               error={chat.sessionsError}
               activeId={chat.state.storedSessionId || chat.state.liveSessionId}
+              activeLiveId={chat.state.liveSessionId}
+              currentStatus={displayStatus}
               query={chat.query}
               onQueryChange={chat.setQuery}
               onSearch={() => chat.refreshSessions(chat.query)}
@@ -272,14 +311,19 @@ export default function ChatWorkspace({ chat, isOnline }) {
           <Transcript
             messages={chat.state.messages}
             tools={chat.state.tools}
+            delegations={chat.state.delegations}
             title={chat.state.title}
-            model={chat.state.model}
             connectionState={chat.state.connectionState}
+            displayStatus={displayStatus}
+            statusDetail={detail}
             error={chat.state.error}
             sessionKey={
               chat.state.liveSessionId || chat.state.storedSessionId || ''
             }
           />
+          {chat.modelConfirmation ? (
+            <ModelSwitchDialog confirmation={chat.modelConfirmation} onDecision={chat.respondToModelSwitch} />
+          ) : null}
           <PromptDialogs
             approval={chat.state.approval}
             clarify={chat.state.clarify}
@@ -293,15 +337,21 @@ export default function ChatWorkspace({ chat, isOnline }) {
             value={chat.draft}
             onChange={chat.updateDraft}
             onSend={chat.sendMessage}
+            onQueue={chat.queueMessage}
+            onSteer={chat.steerMessage}
+            busySubmitting={chat.busySubmitting}
             onStop={chat.stop}
             running={chat.state.running}
             disabled={
-              Boolean(chat.bootstrapError) || Boolean(chat.state.switching)
+              Boolean(chat.bootstrapError) || Boolean(chat.state.switching) || chat.sessionSwitching
             }
             offline={!isOnline}
-            statusText={chat.state.statusText}
+            chatState={chat.state}
+            commandNotice={chat.commandNotice}
+            commandCatalog={chat.commandCatalog}
             models={chat.models}
             currentModel={chat.currentModel}
+            currentProvider={chat.currentProvider}
             currentTier={chat.currentTier}
             pendingModel={
               // Live session: the picker must reflect session.info truth — a
@@ -312,6 +362,8 @@ export default function ChatWorkspace({ chat, isOnline }) {
             }
             modelsLoading={chat.modelsLoading}
             modelSwitching={chat.modelSwitching}
+            modelQueued={chat.modelQueued}
+            modelNotice={chat.modelNotice}
             onSwitchModel={chat.switchModel}
             composerHeight={panels.composerHeight}
             onComposerHeightChange={handleComposerHeightChange}
@@ -357,12 +409,17 @@ export default function ChatWorkspace({ chat, isOnline }) {
               onTabChange={(workspaceTab) =>
                 setPanels((current) => ({ ...current, workspaceTab }))
               }
+              activity={chat.state.activity}
+              statusText={chat.state.statusText}
               artifacts={chat.state.artifacts}
               todos={chat.state.todos}
               runtime={chat.runtime}
               usage={chat.state.usage}
               usageBaseline={chat.state.usageBaseline}
               coldStats={chat.state.coldStats}
+              usageReceivedAt={chat.state.usageReceivedAt}
+              usageFresh={chat.state.usageFresh}
+              connectionState={chat.state.connectionState}
               running={chat.state.running}
               statsOpen={panels.statsOpen}
               onStatsToggle={() =>
@@ -376,19 +433,6 @@ export default function ChatWorkspace({ chat, isOnline }) {
         ) : null}
       </div>
 
-      <ActivityDock
-        open={panels.activityOpen}
-        height={panels.activityHeight}
-        onToggle={() =>
-          setPanels((current) => ({
-            ...current,
-            activityOpen: !current.activityOpen,
-          }))
-        }
-        activity={chat.state.activity}
-        statusText={chat.state.statusText}
-      />
-
       {mobileSessionsOpen ? (
         <div className="fixed inset-0 z-[60]">
           <button
@@ -399,11 +443,15 @@ export default function ChatWorkspace({ chat, isOnline }) {
           />
           <div className="absolute inset-y-0 left-0 w-[min(320px,90vw)] bg-[var(--surface-card)] shadow-xl">
             <SessionSidebar
+              taskStatus={taskStatus}
+              nativeActivity={chat.nativeActivity}
               className="h-full"
               sessions={chat.sessions}
               loading={chat.sessionsLoading}
               error={chat.sessionsError}
               activeId={chat.state.storedSessionId || chat.state.liveSessionId}
+              activeLiveId={chat.state.liveSessionId}
+              currentStatus={displayStatus}
               query={chat.query}
               onQueryChange={chat.setQuery}
               onSearch={() => chat.refreshSessions(chat.query)}
@@ -443,12 +491,17 @@ export default function ChatWorkspace({ chat, isOnline }) {
               onTabChange={(workspaceTab) =>
                 setPanels((current) => ({ ...current, workspaceTab }))
               }
+              activity={chat.state.activity}
+              statusText={chat.state.statusText}
               artifacts={chat.state.artifacts}
               todos={chat.state.todos}
               runtime={chat.runtime}
               usage={chat.state.usage}
               usageBaseline={chat.state.usageBaseline}
               coldStats={chat.state.coldStats}
+              usageReceivedAt={chat.state.usageReceivedAt}
+              usageFresh={chat.state.usageFresh}
+              connectionState={chat.state.connectionState}
               running={chat.state.running}
               statsOpen={panels.statsOpen}
               onStatsToggle={() =>

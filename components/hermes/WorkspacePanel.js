@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
+import ActivityLog from './ActivityLog';
 import { getLocalStore } from '@/lib/cache/localStore';
 import {
   readFileListing,
@@ -104,7 +105,7 @@ function FileViewer({ preview, onBack, onDownload }) {
             className="max-w-full rounded-lg object-contain"
           />
         ) : markdown && asText ? (
-          <div className={MARKDOWN_PROSE_CLASSES}>
+          <div className={`markdown-preview ${MARKDOWN_PROSE_CLASSES}`}>
             <ReactMarkdown remarkPlugins={[remarkGfm]}>
               {previewText(preview)}
             </ReactMarkdown>
@@ -126,12 +127,17 @@ function FileViewer({ preview, onBack, onDownload }) {
 export default function WorkspacePanel({
   tab,
   onTabChange,
+  activity,
+  statusText,
   artifacts,
   todos,
   runtime,
   usage,
   usageBaseline,
   coldStats,
+  usageReceivedAt,
+  usageFresh,
+  connectionState,
   running,
   statsOpen,
   onStatsToggle,
@@ -213,7 +219,7 @@ export default function WorkspacePanel({
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
-  const viewerVisible = Boolean(preview) && tab !== 'todos';
+  const viewerVisible = Boolean(preview) && (tab === 'files' || tab === 'artifacts');
 
   return (
     <aside
@@ -230,11 +236,13 @@ export default function WorkspacePanel({
               ['files', 'Files'],
               ['artifacts', 'Artifacts'],
               ['todos', 'Todos'],
+              ['logs', 'Logs'],
             ].map(([id, label]) => (
               <TabsTrigger
                 key={id}
                 active={tab === id}
-                className="flex-1"
+                className="flex-1 px-1"
+                aria-pressed={tab === id}
                 onClick={() => handleTabChange(id)}
               >
                 {label}
@@ -373,6 +381,7 @@ export default function WorkspacePanel({
               )}
             </ul>
           ) : null}
+          {tab === 'logs' ? <ActivityLog activity={activity} statusText={statusText} /> : null}
         </ScrollArea>
       )}
 
@@ -382,6 +391,9 @@ export default function WorkspacePanel({
         usage={usage}
         baseline={usageBaseline}
         cold={coldStats}
+        usageReceivedAt={usageReceivedAt}
+        usageFresh={usageFresh}
+        connectionState={connectionState}
         running={running}
       />
     </aside>

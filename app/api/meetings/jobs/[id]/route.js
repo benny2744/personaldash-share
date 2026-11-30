@@ -45,7 +45,7 @@ export async function PATCH(request, { params }) {
     const job = await requeueMeetingJob(id);
     if (!job) {
       return NextResponse.json(
-        { error: 'Meeting job not found, not retryable, or has no audio' },
+        { error: 'Meeting job not found, not retryable, or has no audio or transcript' },
         { status: 404 },
       );
     }

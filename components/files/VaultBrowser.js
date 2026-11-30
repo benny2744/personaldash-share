@@ -12,6 +12,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { formatBytes } from '@/lib/files/format';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -29,17 +30,10 @@ import { sortVaultEntries } from '@/lib/files/vaultSort';
 import { isPreviewableName } from '@/lib/files/previewTypes';
 import NotePreviewDrawer from '@/components/files/NotePreviewDrawer';
 import FilePreviewDrawer from '@/components/files/FilePreviewDrawer';
+import CopyPathButton from '@/components/files/CopyPathButton';
 
 function isMarkdownName(name) {
   return /\.(md|markdown)$/i.test(name);
-}
-
-function formatBytes(bytes) {
-  if (bytes === null || bytes === undefined) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MB`;
-  return `${(bytes / 1073741824).toFixed(2)} GB`;
 }
 
 function formatWhen(iso) {
@@ -59,7 +53,7 @@ function formatWhen(iso) {
  * Clicking a file opens the preview drawer — .md via NotePreviewDrawer,
  * other text/images via FilePreviewDrawer against /api/vault/download.
  */
-export default function VaultBrowser() {
+export default function VaultBrowser({ hostRoot }) {
   const [cwd, setCwd] = useState('');
   const [entries, setEntries] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -286,6 +280,7 @@ export default function VaultBrowser() {
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-0.5">
+                          <CopyPathButton root={hostRoot} entry={entry} />
                           {entry.type === 'directory' ? (
                             <a
                               href={`/api/vault/download?path=${encodeURIComponent(entry.path)}`}

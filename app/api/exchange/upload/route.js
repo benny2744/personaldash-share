@@ -11,6 +11,7 @@ import {
 } from '@/lib/exchange';
 import { uploadPathSegments } from '@/lib/files/uploadPaths';
 import config from '@/lib/config';
+import { MULTIPART_BUFFER_MAX_BYTES, multipartLimitRejection } from '@/lib/multipartLimit';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -49,6 +50,14 @@ export async function POST(request) {
       return NextResponse.json({ error: 'Forbidden path' }, { status: 403 });
     }
     safeTargetDir = segments.join('/');
+  }
+
+  const blocked = multipartLimitRejection(
+    request,
+    Math.min(config.exchangeUploadMaxBytes, MULTIPART_BUFFER_MAX_BYTES),
+  );
+  if (blocked) {
+    return NextResponse.json({ error: blocked.error }, { status: blocked.status });
   }
 
   let form;

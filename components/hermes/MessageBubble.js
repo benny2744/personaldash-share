@@ -40,12 +40,73 @@ function attachmentIcon(file) {
   return File;
 }
 
-/**
- * User / assistant answer bubble.
- * Tool/reasoning activity is rendered separately via WorkTrace.
- */
+function useClipboardCopy() {
+  const [copyState, setCopyState] = useState('idle');
+  const timer = useRef(null);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState('copied');
+    } catch {
+      setCopyState('error');
+    }
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopyState('idle'), 1500);
+  }
+
+  return { copyState, copyText };
+}
+
+function CodeBlock({ children }) {
+  const snippet = useRef(null);
+  const { copyState, copyText } = useClipboardCopy();
+  const copied = copyState === 'copied';
+
+  function copyCode() {
+    // ReactMarkdown adds one newline to the rendered block. Keep all the
+    // parsed code's own whitespace, including any trailing blank lines.
+    return copyText(snippet.current.textContent.replace(/\n$/, ''));
+  }
+
+  return (
+    <div className="my-3 min-w-0 max-w-full rounded bg-[var(--surface-container-low)]">
+      <div className="flex justify-end px-2 pt-1">
+        <Button variant="ghost" size="sm" onClick={copyCode}>
+          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+          {copied ? 'Copied' : 'Copy code'}
+        </Button>
+      </div>
+      <pre
+        ref={snippet}
+        className="!my-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] [&_code]:[white-space:inherit] [&_code]:[overflow-wrap:inherit]"
+      >
+        {children}
+      </pre>
+      <span role="status" className={copyState === 'error' ? 'block px-2 pb-2 text-xs text-[var(--on-error-container)]' : 'sr-only'}>
+        {copyState === 'error' ? 'Could not copy code. Select the snippet to copy it manually.' : copied ? 'Code copied' : ''}
+      </span>
+    </div>
+  );
+}
 
 const markdownComponents = {
+  table({ node, ...props }) {
+    return (
+      <div className="max-w-full overflow-x-auto" tabIndex={0} role="region" aria-label="Scrollable table">
+        <table className="w-max border-collapse" {...props} />
+      </div>
+    );
+  },
+  th({ node, children, ...props }) {
+    return <th className="border border-[var(--border)] px-2 py-1" {...props}><div className="max-w-[24rem] [overflow-wrap:anywhere]">{children}</div></th>;
+  },
+  td({ node, children, ...props }) {
+    return <td className="border border-[var(--border)] px-2 py-1" {...props}><div className="max-w-[24rem] [overflow-wrap:anywhere]">{children}</div></td>;
+  },
+  pre: CodeBlock,
   a({ href, children, title }) {
     // Every chat link opens a new tab — external sites, dashboard pages, file
     // previews, downloads, Scratchpad — so the transcript stays in place.
@@ -74,27 +135,9 @@ function MessageBubble({
   const isUser = message.role === 'user';
   const isAssistant = message.role === 'assistant';
   const [localError, setLocalError] = useState('');
-  const [copyState, setCopyState] = useState('idle');
-  const copyTimerRef = useRef(null);
+  const { copyState, copyText } = useClipboardCopy();
   const speakable = canSpeakReply(message);
 
-  useEffect(
-    () => () => {
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    },
-    [],
-  );
-
-  async function handleCopyClick() {
-    try {
-      await navigator.clipboard.writeText(message.content || '');
-      setCopyState('copied');
-    } catch {
-      setCopyState('error');
-    }
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopyState('idle'), 1500);
-  }
   const buttonState = playbackButtonState(
     playbackState,
     playbackActiveId,
@@ -175,11 +218,11 @@ function MessageBubble({
         </div>
 
         {isUser ? (
-          <div className="whitespace-pre-wrap break-words">
+          <div className="chat-plain text-lg whitespace-pre-wrap [overflow-wrap:anywhere]">
             {message.content}
           </div>
         ) : (
-          <div className="prose prose-sm max-w-none break-words prose-p:my-2 prose-pre:bg-[var(--surface-container-low)] prose-pre:text-[var(--text-primary)]">
+          <div className="chat-markdown text-lg chat-prose max-w-none [overflow-wrap:anywhere] prose-pre:bg-[var(--surface-container-low)] prose-pre:text-[var(--text-primary)]">
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
               components={markdownComponents}
@@ -201,9 +244,9 @@ function MessageBubble({
             {message.attachments.map((file) => {
               const Icon = attachmentIcon(file);
               return (
-                <Badge key={`${file.name}-${file.size}`} variant="secondary">
-                  <Icon size={12} className="mr-1" />
-                  {file.name || 'attachment'}
+                <Badge key={`${file.name}-${file.size}`} variant="secondary" className="max-w-full min-w-0 whitespace-normal">
+                  <Icon size={12} className="mr-1 shrink-0" />
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{file.name || 'attachment'}</span>
                 </Badge>
               );
             })}
@@ -218,7 +261,7 @@ function MessageBubble({
             size="icon"
             variant="ghost"
             className="h-7 w-7 text-[var(--text-muted)]"
-            onClick={handleCopyClick}
+            onClick={() => copyText(message.content || '')}
             aria-label="Copy message"
             title={
               copyState === 'copied'

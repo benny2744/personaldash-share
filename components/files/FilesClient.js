@@ -28,7 +28,7 @@ function safeExchangePath(value) {
   return value.split('/').every((part) => part && part !== '..' && !part.startsWith('.'));
 }
 
-export default function FilesClient({ labMode = false }) {
+export default function FilesClient({ labMode = false, hostRoots = {} }) {
   const [tab, setTab] = useState('exchange');
   const [previewPath, setPreviewPath] = useState(null);
   const [exchangePath, setExchangePath] = useState(null);
@@ -118,8 +118,8 @@ export default function FilesClient({ labMode = false }) {
           </TabsTrigger>
         </TabsList>
         <div className="flex min-h-0 flex-col pt-4">
-          {tab === 'exchange' && <ExchangeBrowser />}
-          {tab === 'browse' && <VaultBrowser />}
+          {tab === 'exchange' && <ExchangeBrowser hostRoot={hostRoots.exchange} labMode={labMode} />}
+          {tab === 'browse' && <VaultBrowser hostRoot={hostRoots.vault} />}
           {tab === 'search' && <VaultSearchBrowser />}
         </div>
       </Tabs>

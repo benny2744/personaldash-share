@@ -51,15 +51,9 @@ export async function PATCH(request, { params }) {
     }
 
     if (!(await fileExists(project.note.filepath))) {
-      await prisma.$transaction([
-        prisma.project.deleteMany({ where: { id: project.id } }),
-        prisma.note.update({
-          where: { id: project.note.id },
-          data: { deletedAt: new Date() },
-        }),
-      ]);
+      // The vault may be unmounted. Only the indexer reconciles deletions.
       return NextResponse.json(
-        { error: 'Backing note file is missing; stale project removed', stale: true },
+        { error: 'Backing note file is unavailable', stale: true },
         { status: 410 },
       );
     }

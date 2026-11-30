@@ -1,21 +1,24 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { createReplyPlaybackController } from '@/lib/hermes/voicePlayback';
 import { groupTranscriptRows } from '@/lib/hermes/transcriptGrouper';
 import MessageBubble from './MessageBubble';
 import WorkTrace from './WorkTrace';
+import StatusIndicator from './StatusIndicator';
 
 const BOTTOM_THRESHOLD_PX = 80;
 
-export default function Transcript({
+function Transcript({
   messages,
   tools,
+  delegations,
   title,
-  model,
   connectionState,
+  displayStatus,
+  statusDetail,
   error,
   sessionKey = '',
 }) {
@@ -30,8 +33,8 @@ export default function Transcript({
   const [playback, setPlayback] = useState({ state: 'idle', activeId: null });
   const [hasNewBelow, setHasNewBelow] = useState(false);
   const rows = useMemo(
-    () => groupTranscriptRows(messages, tools),
-    [messages, tools],
+    () => groupTranscriptRows(messages, tools, delegations),
+    [messages, tools, delegations],
   );
 
   useEffect(() => {
@@ -64,9 +67,20 @@ export default function Transcript({
   }, []);
 
   const scrollToBottom = useCallback((behavior = 'smooth') => {
-    endRef.current?.scrollIntoView({ behavior, block: 'end' });
+    const el = scrollRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior });
     followRef.current = true;
     setHasNewBelow(false);
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (followRef.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
   }, []);
 
   const handleTogglePlayback = useCallback(
@@ -101,35 +115,30 @@ export default function Transcript({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
-        <div className="min-w-0">
-          <h2 className="truncate text-sm font-semibold text-[var(--text-primary)]">
-            {title || 'Hermes Chat'}
-          </h2>
-          <p className="truncate text-xs text-[var(--text-muted)]">
-            {model || 'model unset'} · {connectionState}
-          </p>
-        </div>
+      <div data-layout="chat-session-header" className="@container flex min-h-8 shrink-0 items-center gap-2 border-b border-[var(--border)] px-2 sm:px-4">
+        <h2 title={title} className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-primary)]">
+          {title || 'Hermes Chat'}
+        </h2>
+        {statusDetail ? (
+          <span aria-hidden="true" className="hidden max-w-[40%] truncate text-xs text-[var(--text-muted)] @min-[36rem]:block">
+            {statusDetail}
+          </span>
+        ) : null}
+        <span aria-live="polite" aria-atomic="true" className="flex min-w-0 max-w-[65%] shrink-0">
+          <StatusIndicator status={displayStatus} detail={statusDetail} />
+        </span>
       </div>
 
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <ScrollArea
           ref={scrollRef}
           onScroll={handleScroll}
-          className="flex-1 px-3 py-4 sm:px-6"
+          data-scroll-region="chat-transcript"
+          className="flex-1 px-2 py-2 sm:px-5 sm:py-3"
         >
           <div className="mx-auto flex max-w-[min(72rem,100%)] flex-col gap-3">
             {rows.length === 0 ? (
-              <div className="rounded-2xl bg-[var(--surface-container-low)] px-6 py-10 text-center">
-                <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                  Ask Hermes anything
-                </h3>
-                <p className="mt-2 text-sm text-[var(--text-secondary)]">
-                  Your tasks, calendar, meetings, and notes in one thread. Tool
-                  calls and reasoning show as a compact summary above each
-                  answer.
-                </p>
-              </div>
+              <p className="py-4 text-center text-sm text-[var(--text-secondary)]">Ask Hermes anything</p>
             ) : null}
 
             {rows.map((row) => {
@@ -143,6 +152,7 @@ export default function Transcript({
                       summary={row.summary}
                       reasoning={row.reasoning}
                       tools={row.tools}
+                      delegations={row.delegations}
                       running={row.running}
                       interrupted={row.interrupted}
                     />
@@ -194,3 +204,5 @@ export default function Transcript({
     </div>
   );
 }
+
+export default memo(Transcript);

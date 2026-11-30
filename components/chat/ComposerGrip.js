@@ -63,7 +63,7 @@ export default function ComposerGrip({
       onMouseDown={handleMouseDown}
       onDoubleClick={onReset}
       title="Drag to resize the composer · double-click to reset"
-      className="mx-auto mb-1.5 h-1.5 w-10 shrink-0 cursor-row-resize rounded-full bg-[var(--border)] transition-colors hover:bg-[var(--accent-muted)]"
+      className="chat-composer-grip mx-auto mb-1 h-1 w-10 shrink-0 cursor-row-resize rounded-full bg-[var(--border)] transition-colors hover:bg-[var(--accent-muted)]"
     />
   );
 }

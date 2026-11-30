@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { formatBytes } from '@/lib/files/format';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { getLocalStore } from '@/lib/cache/localStore';
 import { getCacheStatus, pruneIfNeeded } from '@/lib/cache/manager';
@@ -30,13 +31,6 @@ const CATEGORY_LABELS = {
   agent: 'Agent chats',
   other: 'Other',
 };
-
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const exp = Math.min(units.length - 1, Math.floor(Math.log2(bytes) / 10));
-  return `${(bytes / 1024 ** exp).toFixed(exp === 0 ? 0 : 1)} ${units[exp]}`;
-}
 
 export default function SettingsClient() {
   const [status, setStatus] = useState(null);

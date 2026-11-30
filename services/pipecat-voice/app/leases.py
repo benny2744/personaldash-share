@@ -41,8 +41,8 @@ def create_lease(
     jti: str,
     now: int | None = None,
 ) -> str:
-    if mode not in {"asr", "tts"}:
-        raise LeaseError("mode must be asr or tts")
+    if mode not in {"asr", "tts", "live"}:
+        raise LeaseError("mode must be asr, tts or live")
     if not secret:
         raise LeaseError("VOICE_LEASE_SECRET is not configured")
     issued = int(now if now is not None else time.time())
@@ -87,7 +87,7 @@ def verify_lease(
         raise LeaseError("Malformed lease payload") from exc
 
     mode = str(payload.get("mode") or "")
-    if mode not in {"asr", "tts"}:
+    if mode not in {"asr", "tts", "live"}:
         raise LeaseError("Lease mode is invalid")
     if expected_mode and mode != expected_mode:
         raise LeaseError(f"Lease mode mismatch (wanted {expected_mode})")

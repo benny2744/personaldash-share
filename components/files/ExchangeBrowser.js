@@ -24,12 +24,15 @@ import {
 } from 'lucide-react';
 import PQueue from 'p-queue';
 import { Button } from '@/components/ui/button';
+import { formatBytes } from '@/lib/files/format';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { isMarkdownPath } from '@/lib/hermes/filePreview';
 import FilePreviewDrawer from '@/components/files/FilePreviewDrawer';
+import CopyPathButton from '@/components/files/CopyPathButton';
+import ExchangeRelocateDialog from '@/components/files/ExchangeRelocateDialog';
 import {
   sanitizeRelativeUploadPath,
   uploadPathSegments,
@@ -44,12 +47,10 @@ const QUICK_LINKS = [
 
 const UPLOAD_CONCURRENCY = 4;
 
-function formatBytes(bytes) {
-  if (bytes === null || bytes === undefined) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(2)} GB`;
-  return `${(bytes / 1073741824).toFixed(2)} GB`;
+function canRelocate(entry) {
+  if (!entry.relocatable || typeof entry.path !== 'string' || entry.path.length > 4096) return false;
+  const parts = entry.path.split('/');
+  return parts.length >= 2 && ['inbox', 'outputs'].includes(parts[0]) && parts.every((s) => s && s.isWellFormed() && !s.startsWith('.') && !/[\\/\x00-\x1f\x7f]/.test(s) && new TextEncoder().encode(s).length <= 255);
 }
 
 function formatWhen(iso) {
@@ -192,7 +193,7 @@ async function uploadOne(body, filename, dir, createDirs) {
   if (!res.ok) throw new Error(data.error || 'Upload failed');
 }
 
-export default function ExchangeBrowser() {
+export default function ExchangeBrowser({ hostRoot, labMode = false }) {
   const [cwd, setCwd] = useState('inbox');
   const [entries, setEntries] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -201,11 +202,19 @@ export default function ExchangeBrowser() {
   const [uploads, setUploads] = useState([]);
   const [previewFile, setPreviewFile] = useState(null);
   const [zipPrompt, setZipPrompt] = useState(null);
+  const [relocate, setRelocate] = useState(null);
+  const [moveDestination, setMoveDestination] = useState(null);
+  const [relocateWarning, setRelocateWarning] = useState('');
+  const requestGeneration = useRef(0);
+  const currentDirectory = useRef(cwd);
+  currentDirectory.current = cwd;
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
   const dragDepthRef = useRef(0);
 
   const fetchDirectory = useCallback(async (dirPath) => {
+    if (dirPath !== currentDirectory.current) return;
+    const generation = ++requestGeneration.current;
     setLoading(true);
     setError(null);
     try {
@@ -214,11 +223,11 @@ export default function ExchangeBrowser() {
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load directory');
-      setEntries(data.entries || []);
+      if (generation === requestGeneration.current && dirPath === currentDirectory.current) setEntries(data.entries || []);
     } catch (err) {
-      setError(err.message);
+      if (generation === requestGeneration.current && dirPath === currentDirectory.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (generation === requestGeneration.current && dirPath === currentDirectory.current) setLoading(false);
     }
   }, []);
 
@@ -711,7 +720,9 @@ export default function ExchangeBrowser() {
                           {formatWhen(entry.modifiedAt)}
                         </span>
                       </button>
-                      <div className="mr-1 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                      <div className="mr-1 flex shrink-0 items-center gap-0.5">
+                        <CopyPathButton root={hostRoot} entry={entry} />
+                        {!labMode && canRelocate(entry) && <><button type="button" className="rounded p-1.5 text-xs" onClick={() => setRelocate({ entry, mode: 'rename' })} aria-label={`Rename ${entry.name}`}>Rename</button><button type="button" className="rounded p-1.5 text-xs" onClick={() => setRelocate({ entry, mode: 'move' })} aria-label={`Move ${entry.name}`}>Move</button></>}
                         <a
                           href={`/api/exchange/download?path=${encodeURIComponent(entry.path)}`}
                           download={`${entry.name}.zip`}
@@ -758,7 +769,9 @@ export default function ExchangeBrowser() {
                           {formatBytes(entry.size)}
                         </span>
                       </div>
-                      <div className="mr-1 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                      <div className="mr-1 flex shrink-0 items-center gap-0.5">
+                        <CopyPathButton root={hostRoot} entry={entry} />
+                        {!labMode && canRelocate(entry) && <><button type="button" className="rounded p-1.5 text-xs" onClick={() => setRelocate({ entry, mode: 'rename' })} aria-label={`Rename ${entry.name}`}>Rename</button><button type="button" className="rounded p-1.5 text-xs" onClick={() => setRelocate({ entry, mode: 'move' })} aria-label={`Move ${entry.name}`}>Move</button></>}
                         {isPreviewableName(entry.name) && (
                           <button
                             type="button"
@@ -789,6 +802,9 @@ export default function ExchangeBrowser() {
         </CardContent>
       </Card>
 
+      {moveDestination && <div role="status" className="text-sm">Moved. <button type="button" className="underline" onClick={() => { setCwd(moveDestination); setMoveDestination(null); }}>Open destination</button></div>}
+      {relocateWarning && <div role="alert" className="text-sm">{relocateWarning} <button type="button" className="underline" onClick={() => setRelocateWarning('')}>Dismiss</button></div>}
+      {relocate && <ExchangeRelocateDialog entry={relocate.entry} mode={relocate.mode} onClose={() => setRelocate(null)} onAmbiguous={() => { setRelocate(null); setRelocateWarning('Result unknown. Check the source and destination before retrying.'); fetchDirectory(cwd); }} onDone={(_path, destination) => { setRelocate(null); setMoveDestination(destination); fetchDirectory(cwd); }} />}
       {zipPrompt && (
         <div
           className="fixed inset-0 z-[70] flex items-center justify-center bg-black/30 p-4"

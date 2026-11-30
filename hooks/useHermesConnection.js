@@ -30,12 +30,15 @@ export function useHermesConnection({
   const wasRunningOnDisconnect = useRef(false);
   const reconnectNowRef = useRef(null);
   const reconnectInFlightRef = useRef(false);
+  const reconnectPendingRef = useRef(false);
   const ensureConnectedRef = useRef(null);
   const scheduleReconnectRef = useRef(null);
   const onConnectionStateRef = useRef(null);
   const onEventRef = useRef(null);
   const getSnapshotRef = useRef(null);
   const onConnectedRef = useRef(null);
+  const lifecycle = useRef(0);
+  const initialized = useRef(false);
 
   useEffect(() => {
     onConnectionStateRef.current = onConnectionState;
@@ -56,26 +59,50 @@ export function useHermesConnection({
   // Shared reconnect attempt body: connect, then rebind the stored session.
   // Used by both the backoff timer and the foreground (visibility) kick.
   reconnectNowRef.current = async () => {
-    if (reconnectInFlightRef.current) return;
+    if (reconnectInFlightRef.current) {
+      reconnectPendingRef.current = true;
+      return;
+    }
+    const generation = lifecycle.current;
     reconnectInFlightRef.current = true;
     try {
       await ensureConnectedRef.current?.();
-      const current = getSnapshotRef.current?.();
-      if (current?.storedSessionId) {
-        await resumeSessionRef.current?.(current.storedSessionId, {
-          afterDisconnect: wasRunningOnDisconnect.current,
-        });
+      if (generation !== lifecycle.current) return;
+      if (!initialized.current) {
+        await onConnectedRef.current?.();
+        if (generation !== lifecycle.current) return;
+        initialized.current = true;
+      } else {
+        const current = getSnapshotRef.current?.();
+        if (current?.storedSessionId) {
+          await resumeSessionRef.current?.(current.storedSessionId, {
+            afterDisconnect: wasRunningOnDisconnect.current,
+            reconnect: true,
+          });
+        }
       }
-      wasRunningOnDisconnect.current = false;
-      reconnectAttempt.current = 0;
+      if (generation !== lifecycle.current) return;
+      if (runtime.connectionState === 'open') {
+        wasRunningOnDisconnect.current = false;
+        reconnectAttempt.current = 0;
+      }
     } catch (error) {
+      if (generation !== lifecycle.current) return;
       reconnectAttempt.current += 1;
       const close = runtime.lastCloseDiagnostic();
       const base = error.message || String(error);
       setBootstrapError(close ? `${base} [${close}]` : base);
       scheduleReconnectRef.current?.();
     } finally {
-      reconnectInFlightRef.current = false;
+      if (generation === lifecycle.current) {
+        reconnectInFlightRef.current = false;
+        const pending = reconnectPendingRef.current;
+        reconnectPendingRef.current = false;
+        if (pending && !intentionalClose.current &&
+            (runtime.connectionState !== 'open' || !initialized.current || reconnectAttempt.current > 0)) {
+          scheduleReconnectRef.current?.();
+        }
+      }
     }
   };
 
@@ -84,19 +111,26 @@ export function useHermesConnection({
     const delay = reconnectDelayMs(reconnectAttempt.current);
     reconnectTimer.current = setTimeout(() => {
       reconnectTimer.current = null;
-      reconnectNowRef.current?.();
+      if (runtime.connectionState !== 'open' || !initialized.current || reconnectAttempt.current > 0) {
+        reconnectNowRef.current?.();
+      }
     }, delay);
   };
 
   const ensureConnected = useCallback(async () => {
+    const generation = lifecycle.current;
     try {
       await runtime.connect();
-      reconnectAttempt.current = 0;
-      setBootstrapError(null);
+      if (generation === lifecycle.current) {
+        reconnectAttempt.current = 0;
+        setBootstrapError(null);
+      }
     } catch (error) {
-      const close = runtime.lastCloseDiagnostic();
-      const base = error.message || String(error);
-      setBootstrapError(close ? `${base} [${close}]` : base);
+      if (generation === lifecycle.current) {
+        const close = runtime.lastCloseDiagnostic();
+        const base = error.message || String(error);
+        setBootstrapError(close ? `${base} [${close}]` : base);
+      }
       throw error;
     }
   }, [runtime]);
@@ -106,8 +140,13 @@ export function useHermesConnection({
   }, [ensureConnected]);
 
   useEffect(() => {
+    lifecycle.current += 1;
+    initialized.current = false;
+    reconnectInFlightRef.current = false;
+    reconnectPendingRef.current = false;
+    reconnectAttempt.current = 0;
+    wasRunningOnDisconnect.current = false;
     intentionalClose.current = false;
-    let cancelled = false;
 
     const offState = runtime.onConnectionState((connectionState) => {
       onConnectionStateRef.current?.(connectionState);
@@ -132,19 +171,14 @@ export function useHermesConnection({
     // run an opportunistic prune. Never blocks chat startup.
     ensurePersistence().catch(() => {});
     pruneIfNeeded(cacheStore()).catch(() => {});
-    (async () => {
-      try {
-        await ensureConnectedRef.current?.();
-        if (!cancelled) await onConnectedRef.current?.();
-      } catch (error) {
-        if (!cancelled) setBootstrapError(error.message || String(error));
-      }
-    })();
+    reconnectNowRef.current?.();
 
     return () => {
-      cancelled = true;
+      lifecycle.current += 1;
       intentionalClose.current = true;
+      reconnectPendingRef.current = false;
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
       offState();
       offEvent();
       runtime.disconnect();

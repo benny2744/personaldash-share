@@ -56,8 +56,8 @@ export default function KanbanColumn({
       <div
         data-scroll-region="kanban-tasks"
         className={cn(
-          'flex min-h-0 flex-1 flex-col gap-3 pr-2',
-          singleColumn ? 'overflow-visible' : 'overflow-y-auto',
+          'flex flex-1 flex-col gap-3 pr-2',
+          singleColumn ? 'min-h-40 overflow-visible' : 'min-h-0 overflow-y-auto',
         )}
         onDrop={onDrop}
         onDragOver={onDragOver}

@@ -2,7 +2,7 @@ import { abortMultipartUpload } from '@/lib/meetingPipeline/storage';
 import {
   findMeetingJob,
   listMeetingUploads,
-  updateMeetingJob,
+  transitionMeetingJob,
   updateMeetingUpload,
 } from '@/lib/meetingPipeline/jobsDb';
 import { jsonError } from '@/lib/meetingPipeline/uploadHelpers';
@@ -21,6 +21,14 @@ export async function POST(request, { params }) {
 
   const job = await findMeetingJob(jobId);
   if (!job) return jsonError('Job not found', 404);
+
+  const cancelled = await transitionMeetingJob(jobId, ['uploading', 'completing'], {
+    status: 'cancelled', step: 'cancelled', error: 'Upload cancelled', finishedAt: new Date(),
+  });
+  if (!cancelled && job.status !== 'cancelled') {
+    const latest = await findMeetingJob(jobId);
+    return Response.json({ jobId, status: latest.status });
+  }
 
   const uploads = await listMeetingUploads(jobId);
   await Promise.all(
@@ -57,13 +65,6 @@ export async function POST(request, { params }) {
         }).catch(() => {}),
       ),
   );
-
-  await updateMeetingJob(jobId, {
-    status: 'cancelled',
-    step: 'cancelled',
-    error: 'Upload cancelled',
-    finishedAt: new Date(),
-  }).catch(() => {});
 
   console.log('[meeting-upload] submission aborted', { jobId });
 

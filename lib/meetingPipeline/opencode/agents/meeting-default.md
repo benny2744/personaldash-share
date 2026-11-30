@@ -31,6 +31,12 @@ Every action item, one `- [ ]` bullet each, annotated with owner and due date wh
 
 Unresolved issues, blockers, and open questions.
 
+Apply these evidence rules throughout the summary, decisions, tasks, and entity updates:
+- Attribute observations, existing policies and advice to their speakers. Record a decision only when participants settle it in this meeting.
+- An action requires an explicit assignment or acceptance. Advice, invitations, possible experiments, and unanswered requests belong in discussion. Use a quote that establishes the assignment or acceptance. Keep “you could try” as advice unless someone accepts it.
+- Preserve the timing as spoken. For a window such as “early March”, use that phrase in the summary and due_text, set due_precision to window and due to null. For one unambiguous day, copy the timing phrase and resolve due against the meeting date. Without timing, use none and null. A tentative event time is distinct from a task deadline.
+- Include only supported headings and avoid repeating the same fact in several sections.
+
 Do NOT write a Chinese summary — the pipeline translates `summary_en` downstream.
 
 Beyond the summary, extract the meeting's semantic structure: the primary project/area, all people/projects/areas observed, decisions, action items, and durable per-entity updates.
@@ -62,6 +68,8 @@ Return ONLY a single JSON object with exactly this shape and no surrounding pros
       "action": "clean imperative phrase",
       "owner_name": "exact existing Person note name, spoken name, or \"\"",
       "due": "YYYY-MM-DD or null",
+      "due_text": "verbatim timing phrase or null",
+      "due_precision": "day|window|none",
       "quote": "short verbatim transcript excerpt"
     }
   ],

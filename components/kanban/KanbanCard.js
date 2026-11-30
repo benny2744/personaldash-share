@@ -2,6 +2,7 @@ import React, { useMemo, useRef } from 'react';
 import { Archive, CalendarDays, Check, FolderOpen } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
+import { taskDueDay, taskDueOffset } from '@/lib/taskDueDate';
 
 const PRIORITY_META = {
   high: { label: 'High', variant: 'priority-high' },
@@ -36,13 +37,13 @@ export default function KanbanCard({
     [normalizedStatus, statusOptions],
   );
 
-  const isOverdue =
-    task.whenDate &&
-    new Date(task.whenDate) < new Date() &&
+  const dueOffset = taskDueOffset(task.whenDate);
+  const isOverdue = dueOffset !== null && dueOffset < 0 &&
     !['done', 'archived'].includes(status);
 
-  const dateStr = task.whenDate
-    ? new Date(task.whenDate).toLocaleDateString(undefined, {
+  const dueDay = taskDueDay(task.whenDate);
+  const dateStr = dueDay
+    ? new Date(`${dueDay}T00:00:00`).toLocaleDateString(undefined, {
         month: 'short',
         day: 'numeric',
       })

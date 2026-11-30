@@ -89,7 +89,7 @@ function CachedVideo({ media, label, onPreview }) {
 function MessageContent({ message, onPreview }) {
   const segments = parseMediaSegments(message.content);
   return (
-    <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+    <div className="chat-plain whitespace-pre-wrap break-words text-lg">
       {segments.map((seg, index) => {
         if (seg.type === 'text') return <span key={index}>{seg.text}</span>;
         if (seg.type === 'file') {
@@ -259,7 +259,7 @@ export default function DingTalkThread({
                   </div>
                 ) : null}
                 {message.recalled ? (
-                  <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                  <div className="chat-plain whitespace-pre-wrap break-words text-lg">
                     (message recalled)
                   </div>
                 ) : (

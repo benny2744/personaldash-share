@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import config from '@/lib/config';
 import { errorResponse } from '@/lib/api';
+import { MULTIPART_BUFFER_MAX_BYTES, multipartLimitRejection } from '@/lib/multipartLimit';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -129,6 +130,12 @@ function truncateText(text) {
 }
 
 export async function POST(request) {
+  const blocked = multipartLimitRejection(
+    request,
+    Math.min(MAX_BYTES, MULTIPART_BUFFER_MAX_BYTES),
+  );
+  if (blocked) return errorResponse(blocked.error, blocked.status);
+
   let form;
   try {
     form = await request.formData();

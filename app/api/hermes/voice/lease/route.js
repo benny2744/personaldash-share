@@ -34,8 +34,8 @@ export async function POST(request) {
   }
 
   const mode = String(body?.mode || '').trim();
-  if (mode !== 'asr' && mode !== 'tts') {
-    return errorResponse('mode must be asr or tts', 400);
+  if (mode !== 'asr' && mode !== 'tts' && mode !== 'live') {
+    return errorResponse('mode must be asr, tts or live', 400);
   }
 
   try {

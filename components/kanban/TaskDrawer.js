@@ -19,6 +19,7 @@ import { Select } from '@/components/ui/select';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { TASK_CONTEXTS, TASK_PRIORITIES, TASK_STATUSES } from '@/lib/domain';
+import { taskDueDay, taskDueOffset } from '@/lib/taskDueDate';
 import {
   parseCsv,
   toCsv,
@@ -139,16 +140,16 @@ export default function TaskDrawer({
   const statusVariant = STATUS_VARIANT[status] || 'secondary';
   const priorityVariant = priority ? `priority-${priority}` : null;
 
-  const dateStr = task.whenDate
-    ? new Date(task.whenDate).toLocaleDateString(undefined, {
+  const dueDay = taskDueDay(task.whenDate);
+  const dateStr = dueDay
+    ? new Date(`${dueDay}T00:00:00`).toLocaleDateString(undefined, {
         month: 'short',
         day: 'numeric',
         year: 'numeric',
       })
     : null;
-  const isOverdue =
-    task.whenDate &&
-    new Date(task.whenDate) < new Date() &&
+  const dueOffset = taskDueOffset(task.whenDate);
+  const isOverdue = dueOffset !== null && dueOffset < 0 &&
     !['done', 'archived'].includes(status);
 
   const handleMetadataChange = (field, value) => {

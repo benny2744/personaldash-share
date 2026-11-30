@@ -138,6 +138,7 @@ export default function Sidebar({ labMode = false }) {
               (!item.labOnly || labMode) &&
               (!labMode ||
                 ![
+                  '/assistant',
                   '/terminal',
                   '/opencode-frame',
                   '/llm-status',

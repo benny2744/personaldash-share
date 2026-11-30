@@ -60,7 +60,7 @@ export default function HermesPlanPreviewDrawer({ path, onClose }) {
       ) : state.error ? (
         <p className="rounded-lg bg-[var(--error-container)]/20 p-4 text-sm">{state.error}</p>
       ) : /\.md$/i.test(name) ? (
-        <div className="prose prose-sm max-w-none break-words">
+        <div className="markdown-preview prose prose-sm max-w-none break-words">
           <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ img: () => null }}>{state.text}</ReactMarkdown>
         </div>
       ) : (

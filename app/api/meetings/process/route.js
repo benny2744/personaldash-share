@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import path from 'path';
 import config from '@/lib/config';
+import { MULTIPART_BUFFER_MAX_BYTES, multipartLimitRejection } from '@/lib/multipartLimit';
 import { putObject } from '@/lib/meetingPipeline/storage';
 import { enqueueMeetingJob } from '@/lib/meetingPipeline/job';
 import {
@@ -91,6 +92,11 @@ async function uploadFile(jobId, file, key) {
 }
 
 export async function POST(request) {
+  const blocked = multipartLimitRejection(
+    request,
+    Math.min(config.meetingAudioMaxBytes, MULTIPART_BUFFER_MAX_BYTES),
+  );
+  if (blocked) return errorResponse(blocked.error, blocked.status);
   let formData;
   try {
     formData = await request.formData();

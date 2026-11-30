@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { NextResponse } from 'next/server';
-import { resolveVaultPath } from '@/lib/vault';
+import { resolveVaultPath, webVaultPath } from '@/lib/vault';
 import { createDirZipStream, zipDownloadName } from '@/lib/files/zipDir';
 
 export const dynamic = 'force-dynamic';
@@ -34,19 +34,6 @@ const CONTENT_TYPES = {
     'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
-function normalizeVaultPath(value) {
-  if (!value) return '';
-  return value.replace(/\\/g, '/').replace(/^\/+/, '');
-}
-
-function isBlockedPath(relativePath) {
-  return (
-    relativePath === 'Secrets' ||
-    relativePath.startsWith('Secrets/') ||
-    /\/\./.test(relativePath)
-  );
-}
-
 function contentDisposition(filename) {
   const fallback = filename.replace(/[^\w. -]/g, '_');
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
@@ -61,21 +48,19 @@ function contentDisposition(filename) {
  */
 export async function GET(request) {
   const { searchParams } = new URL(request.url);
-  const relativePath = normalizeVaultPath(searchParams.get('path'));
+  const input = searchParams.get('path');
 
-  if (!relativePath) {
+  if (!input) {
     return NextResponse.json(
       { error: 'Missing path parameter' },
       { status: 400 },
     );
   }
 
-  if (isBlockedPath(relativePath)) {
-    return NextResponse.json({ error: 'Forbidden path' }, { status: 403 });
-  }
-
   let fullPath;
+  let relativePath;
   try {
+    relativePath = await webVaultPath(input);
     fullPath = resolveVaultPath(relativePath);
   } catch {
     return NextResponse.json({ error: 'Forbidden path' }, { status: 403 });
