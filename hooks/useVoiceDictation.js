@@ -28,6 +28,7 @@ export default function useVoiceDictation({
   busy = false,
 } = {}) {
   const captureRef = useRef(null);
+  const generationRef = useRef(0);
   const liveRef = useRef(false);
   const startingRef = useRef(false);
   const baseRef = useRef('');
@@ -58,6 +59,7 @@ export default function useVoiceDictation({
   }, [voiceState]);
 
   function cleanupRecording() {
+    generationRef.current += 1;
     liveRef.current = false;
     startingRef.current = false;
     if (captureRef.current) {
@@ -103,6 +105,7 @@ export default function useVoiceDictation({
   async function start(baseText = '') {
     if (!micEnabledRef.current || startingRef.current) return;
     startingRef.current = true;
+    const generation = ++generationRef.current;
     setStarting(true);
     // Tear down any post-stop settle window from a previous take.
     if (captureRef.current) {
@@ -119,8 +122,9 @@ export default function useVoiceDictation({
     liveRef.current = true;
     try {
       const capture = await startStreamingTranscription({
-        onPartial: applyPartial,
+        onPartial: (text) => { if (generationRef.current === generation) applyPartial(text); },
         onSettled: (info) => {
+          if (generationRef.current !== generation) return;
           liveRef.current = false;
           startingRef.current = false;
           if (captureRef.current === capture) {
@@ -135,15 +139,21 @@ export default function useVoiceDictation({
           onSettledRef.current?.(info);
         },
         onAutoStop: () => {
-          stop();
+          if (generationRef.current === generation) stop();
         },
         maxSeconds: VOICE_MAX_SECONDS,
       });
+      if (generationRef.current !== generation) {
+        try { capture.cancel(); } catch { /* already stopped */ }
+        return;
+      }
       captureRef.current = capture;
       setVoiceState('recording');
       setStarting(false);
     } catch (error) {
+      if (generationRef.current !== generation) return;
       cleanupRecording();
+      setStarting(false);
       setVoiceState('error');
       setVoiceError(
         error?.name === 'NotAllowedError'
@@ -194,6 +204,7 @@ export default function useVoiceDictation({
 
   function cancel() {
     cleanupRecording();
+    setStarting(false);
     onResetRef.current?.(baseRef.current);
     lastAppliedRef.current = baseRef.current;
     setVoiceState('idle');

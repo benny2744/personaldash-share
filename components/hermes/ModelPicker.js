@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Loader2 } from 'lucide-react';
+import { Check, ChevronDown, Cpu, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { scrollWithinOverflowParent } from '@/lib/hermes/scrollWithin';
 import { cn } from '@/lib/utils';
@@ -152,26 +152,27 @@ export default function ModelPicker({
   let runningIndex = -1;
 
   return (
-    <div className="relative min-w-0" data-model-picker>
+    <div className="relative w-9 shrink-0 @min-[28rem]:w-auto @min-[28rem]:min-w-9 @min-[28rem]:shrink" data-model-picker>
       <Button
         ref={triggerRef}
         type="button"
         size="sm"
         variant="ghost"
-        className="h-9 w-full max-w-40 gap-1 border border-[color:color-mix(in_srgb,var(--outline)_18%,transparent)] px-2 font-normal text-[var(--text-secondary)]"
+        className="h-9 w-full max-w-40 gap-1 px-2 font-normal text-[var(--text-secondary)]"
         disabled={disabled || busy}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
-        title="Choose model"
+        title={`Choose model: ${displayed}`}
+        aria-label={`Choose model: ${displayed}`}
         onClick={() => setOpen((value) => !value)}
       >
         {busy ? (
           <Loader2 size={14} className="shrink-0 animate-spin" />
         ) : (
-          <ChevronDown size={14} className="shrink-0" />
+          <><Cpu size={18} className="shrink-0 @min-[28rem]:hidden" /><ChevronDown size={14} className="hidden shrink-0 @min-[28rem]:block" /></>
         )}
-        <span className="truncate">{displayed}</span>
+        <span className="sr-only @min-[28rem]:not-sr-only @min-[28rem]:truncate">{displayed}</span>
       </Button>
 
       {open ? (

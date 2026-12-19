@@ -28,8 +28,9 @@ import PromptDialogs from './PromptDialogs';
 import ModelSwitchDialog from './ModelSwitchDialog';
 import SessionSidebar from './SessionSidebar';
 import Transcript from './Transcript';
+import RecoveryPanel from './RecoveryPanel';
 import WorkspacePanel from './WorkspacePanel';
-import { selectDisplayStatus, selectStatusDetail, formatChatTitle, createTitleOwner } from '@/lib/hermes/displayStatus';
+import { selectDisplayStatus, formatChatTitle, createTitleOwner } from '@/lib/hermes/displayStatus';
 import { useHermesTaskStatus } from '@/hooks/useHermesTaskStatus';
 import { nativeActivityStatus } from '@/lib/hermes/nativeActivity';
 import { sessionTaskStatus } from '@/lib/hermes/taskStatusProjection';
@@ -97,8 +98,8 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
   const showWorkspace = canDockWorkspace && panels.workspaceOpen;
   const chatMode = panels.chatMode || 'hermes';
   const statusPartition = statusPartitions.find((item) => item.uiProfile === (chat.profile || ''));
-  const taskStatus = useHermesTaskStatus(statusPartition, chat.state.taskStatusFences);
   const activeSessionKey = chat.state.storedSessionId || chat.state.liveSessionId;
+  const taskStatus = useHermesTaskStatus(statusPartition, chat.state.taskStatusFences);
   // Live roster evidence for the opened session (subagent/background counts).
   const nativeRow = chat.nativeActivity?.[activeSessionKey] ||
     chat.nativeActivity?.[chat.state.liveSessionId] || null;
@@ -117,20 +118,6 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
   useEffect(() => {
     titleOwner.current?.update(formatChatTitle(displayStatus.label, chat.state.title));
   }, [hydrated, chatMode, displayStatus.label, chat.state.title]);
-
-  const detailActive = chat.state.connectionState === 'open' && !chat.state.statusUncertain &&
-    Boolean(chat.state.runStatus) && (chat.state.runStatus?.kind === 'compacting' ||
-      (chat.state.runStatus?.kind === 'working' && chat.state.running));
-  const [detailNow, setDetailNow] = useState(0);
-  useEffect(() => {
-    if (!detailActive) return;
-    const timer = setInterval(() => setDetailNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [detailActive]);
-  const detail = [
-    selectStatusDetail(chat.state, detailNow || chat.state.runStatus?.startedAt),
-    displayStatus.detail,
-  ].filter(Boolean).join(' · ');
 
   const setChatMode = (chatMode) =>
     setPanels((current) => ({ ...current, chatMode }));
@@ -239,6 +226,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
         {showSessions ? (
           <>
             <SessionSidebar
+              key={chat.profile}
               taskStatus={taskStatus}
               nativeActivity={chat.nativeActivity}
               className="shrink-0"
@@ -251,9 +239,9 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
               currentStatus={displayStatus}
               query={chat.query}
               onQueryChange={chat.setQuery}
-              onSearch={() => chat.refreshSessions(chat.query)}
+              onSearch={chat.refreshSessions}
               onNew={() => chat.createSession()}
-              onSelect={(id) => chat.resumeSession(id)}
+              onSelect={chat.resumeSession}
               onRename={chat.renameSession}
               onDelete={chat.removeSession}
               pinnedIds={chat.pinnedIds}
@@ -309,18 +297,19 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             </div>
           ) : null}
           <Transcript
-            messages={chat.state.messages}
+            messages={chat.state.messages.filter(message => !message.recovery)}
             tools={chat.state.tools}
             delegations={chat.state.delegations}
             title={chat.state.title}
             connectionState={chat.state.connectionState}
             displayStatus={displayStatus}
-            statusDetail={detail}
+            statusDetail={displayStatus.detail}
             error={chat.state.error}
             sessionKey={
               chat.state.liveSessionId || chat.state.storedSessionId || ''
             }
           />
+          <RecoveryPanel messages={chat.state.messages} uncertain={chat.state.hydrationUncertain} />
           {chat.modelConfirmation ? (
             <ModelSwitchDialog confirmation={chat.modelConfirmation} onDecision={chat.respondToModelSwitch} />
           ) : null}
@@ -333,7 +322,12 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onClarify={chat.respondClarify}
             onSecret={chat.respondSecret}
           />
+          <div style={{ display: chat.state.switching || chat.sessionSwitching ? 'none' : 'contents' }}>
           <Composer
+            key={chat.attachmentOwner}
+            attachmentOwner={chat.attachmentOwner}
+            attachmentIsCurrent={chat.attachmentIsCurrent}
+            attachmentStillOwned={chat.attachmentStillOwned}
             value={chat.draft}
             onChange={chat.updateDraft}
             onSend={chat.sendMessage}
@@ -343,10 +337,11 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onStop={chat.stop}
             running={chat.state.running}
             disabled={
-              Boolean(chat.bootstrapError) || Boolean(chat.state.switching) || chat.sessionSwitching
+              Boolean(chat.bootstrapError) || Boolean(chat.state.switching) || chat.sessionSwitching || chat.unverifiedOwner || chat.reasoningChanging
             }
             offline={!isOnline}
             chatState={chat.state}
+            displayStatus={displayStatus}
             commandNotice={chat.commandNotice}
             commandCatalog={chat.commandCatalog}
             models={chat.models}
@@ -358,16 +353,21 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
               // pre-session pick that survived a resume never overrides it.
               chat.state.liveSessionId || chat.state.storedSessionId
                 ? null
-                : chat.pendingModel || chat.defaultModel
+                : chat.pendingModel
             }
             modelsLoading={chat.modelsLoading}
             modelSwitching={chat.modelSwitching}
             modelQueued={chat.modelQueued}
             modelNotice={chat.modelNotice}
             onSwitchModel={chat.switchModel}
+            draftReasoning={chat.draftReasoning}
+            onReasoningChange={chat.setReasoning}
+            reasoningChanging={chat.reasoningChanging}
+            reasoningError={chat.reasoningError}
             composerHeight={panels.composerHeight}
             onComposerHeightChange={handleComposerHeightChange}
           />
+          </div>
         </div>
 
         {showWorkspace ? (
@@ -443,6 +443,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
           />
           <div className="absolute inset-y-0 left-0 w-[min(320px,90vw)] bg-[var(--surface-card)] shadow-xl">
             <SessionSidebar
+              key={chat.profile}
               taskStatus={taskStatus}
               nativeActivity={chat.nativeActivity}
               className="h-full"
@@ -454,7 +455,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
               currentStatus={displayStatus}
               query={chat.query}
               onQueryChange={chat.setQuery}
-              onSearch={() => chat.refreshSessions(chat.query)}
+              onSearch={chat.refreshSessions}
               onNew={async () => {
                 await chat.createSession();
                 setMobileSessionsOpen(false);

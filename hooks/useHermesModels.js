@@ -18,13 +18,11 @@ export function useHermesModels({
   setPendingModel,
   onApplied,
 }) {
-  const [raw, setRaw] = useState(null);
-  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogs, setCatalogs] = useState(() => new Map());
   const [tiers, setTiers] = useState(null);
   const [operation, setOperation] = useState(null);
   const [queued, setQueued] = useState(null);
   const [notice, setNotice] = useState(null);
-  const loadedFor = useRef(null);
   const requestRef = useRef(null);
   const queueRef = useRef(null);
 
@@ -58,25 +56,23 @@ export function useHermesModels({
   }, []);
 
   useEffect(() => {
-    if (!ready || loadedFor.current === runtime) return;
+    if (!ready || runtime.connectionState !== 'open' || catalogs.get(runtime)?.ok) return;
     let alive = true;
-    setCatalogLoading(true);
+    setCatalogs(previous => new Map(previous).set(runtime, { ok: false, pending: true, result: null }));
     runtime.models.options().then(result => {
-      if (!alive) return;
-      setRaw({ runtime, result });
-      loadedFor.current = runtime;
+      if (alive) setCatalogs(previous => new Map(previous).set(runtime, { ok: true, result }));
     }).catch(() => {
-      if (alive) setRaw(null);
-    }).finally(() => {
-      if (alive) setCatalogLoading(false);
+      if (alive) setCatalogs(previous => new Map(previous).set(runtime, { ok: false, result: null }));
     });
     return () => { alive = false; };
+    // Retry failures on the next connection, not immediately after settlement.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, runtime]);
 
+  const catalog = catalogs.get(runtime);
   const models = useMemo(() => buildTierCatalog(tiers || [],
-    normalizeModelOptions(raw?.runtime === runtime ? raw.result : null)), [raw, runtime, tiers]);
+    normalizeModelOptions(catalog?.result || null)), [catalog, tiers]);
   const tierModels = models.groups.find(group => group.slug === 'tier')?.models;
-  const defaultModel = tierModels?.find(model => model.tier === 'fast') || null;
 
   const switchModel = useCallback((model, options = {}) => {
     const liveId = options.sessionId ?? sessionId;
@@ -100,7 +96,7 @@ export function useHermesModels({
     request.promise = (async () => {
       try {
         const result = await requestModelSwitch({
-          runtime, sessionId: liveId, model, current,
+          runtime, sessionId: liveId, model, current, reasoningEffort: options.reasoningEffort,
           confirm: (message) => new Promise(resolve => {
             request.respond = resolve;
             setOperation({ generation: owner, confirmation: { model: model.id, message } });
@@ -176,9 +172,8 @@ export function useHermesModels({
     currentTier: tierModels?.find(model =>
       model.id === active.model && (!active.provider || model.provider === active.provider),
     )?.tier || null,
-    defaultModel,
     pendingModel,
-    loading: catalogLoading || tiers === null,
+    loading: !catalog || catalog.pending || tiers === null,
     switching: Boolean(visibleOperation),
     queued: Boolean(queuedPick),
     confirmation: visibleOperation?.confirmation,

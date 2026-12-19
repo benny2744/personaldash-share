@@ -5,10 +5,9 @@ import { MoreHorizontal, Pin, Plus, Search, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Badge } from '@/components/ui/badge';
 import ProfilePicker from './ProfilePicker';
 import StatusIndicator from './StatusIndicator';
-import { orderSessionsByPin } from '@/lib/hermes/sessionOrder';
+import { groupSessions } from '@/lib/hermes/sessionOrder';
 import { epochToMs } from '@/lib/hermes/time';
 import { cn } from '@/lib/utils';
 import { displaySessionId, sessionTaskStatus } from '@/lib/hermes/taskStatusProjection';
@@ -65,12 +64,12 @@ export default function SessionSidebar({
   className,
   style,
 }) {
-  // Pins only affect the default recent view; search results stay ranked by
-  // the server.
-  const orderedSessions = useMemo(
-    () => (searching ? sessions : orderSessionsByPin(sessions, pinnedIds)),
-    [searching, sessions, pinnedIds],
-  );
+  const groups = useMemo(() => groupSessions(sessions.map(session => {
+    const id = session.id || session.session_id;
+    const active = Boolean(activeId && (activeId === id || activeId === session.stored_session_id));
+    return { id, session, active, status: mergeNativeActivity(active ? currentStatus : null, nativeActivityStatus(nativeActivity?.[id] || (active && nativeActivity?.[activeLiveId]))) };
+  }), { pinnedIds, searching }), [sessions, pinnedIds, searching, activeId, activeLiveId, currentStatus, nativeActivity]);
+  const orderedSessions = groups.flatMap(group => group.rows);
   const taskOwner = (task) => task.historical ? task.session_id : displaySessionId(taskStatus, task.session_id);
   const activeTaskSessions = new Set((taskStatus?.tasks || [])
     .filter((task) => ['running', 'queued', 'unknown'].includes(task.state)).map(taskOwner));
@@ -154,9 +153,7 @@ export default function SessionSidebar({
               No sessions yet
             </li>
           ) : null}
-          {orderedSessions.map((session) => {
-            const id = session.id || session.session_id;
-            const active = activeId && (activeId === id || activeId === session.stored_session_id);
+          {groups.map(group => <li key={group.label}><div className="px-3 pt-3 text-xs font-medium text-[var(--text-muted)]">{group.label}</div><ul>{group.rows.map(({ session, id, active }) => {
             const pinned = !searching && pinnedIds?.includes(id);
             return (
               <li key={id}>
@@ -181,11 +178,6 @@ export default function SessionSidebar({
                       <span>{formatWhen(session.last_active || session.started_at)}</span>
                       {pinned ? (
                         <Pin size={11} className="shrink-0 fill-current text-[var(--accent)]" />
-                      ) : null}
-                      {session.is_active ? (
-                        <Badge variant="status-doing" className="text-[10px]">
-                          live
-                        </Badge>
                       ) : null}
                     </div>
                   </button>
@@ -231,7 +223,7 @@ export default function SessionSidebar({
                 </div>
               </li>
             );
-          })}
+          })}</ul></li>)}
         </ul>
       </ScrollArea>
     </aside>

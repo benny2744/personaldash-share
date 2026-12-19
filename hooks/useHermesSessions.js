@@ -35,9 +35,18 @@ export function useHermesSessions({
   const [searching, setSearching] = useState(false);
 
   const queryRef = useRef(query);
+  const submittedQueryRef = useRef('');
+  const listGenerationRef = useRef(0);
+  const listAliveRef = useRef(false);
+  const listWritesRef = useRef(new Map());
   const runtimeRef = useRef(runtime);
   const profileRef = useRef(profile);
   const pinnedIdsRef = useRef(pinnedIds);
+  const ownerRef = useRef({ runtime, profile });
+  if (ownerRef.current.runtime !== runtime || ownerRef.current.profile !== profile)
+    ownerRef.current = { runtime, profile };
+  const owner = ownerRef.current;
+  const pinVersionRef = useRef(0);
 
   useEffect(() => {
     queryRef.current = query;
@@ -125,18 +134,28 @@ export function useHermesSessions({
   useEffect(() => {
     runtimeRef.current = runtime;
     profileRef.current = profile;
+    listAliveRef.current = true;
+    submittedQueryRef.current = String(queryRef.current || '').trim();
     setSessions([]);
     setSessionsLoading(true);
     setSessionsError(null);
+    pinnedIdsRef.current = [];
+    pinVersionRef.current += 1;
     setPinnedIds([]);
     setSearching(false);
+    return () => {
+      listAliveRef.current = false;
+      listGenerationRef.current += 1;
+    };
   }, [runtime, profile]);
 
   const refreshPins = useCallback(async () => {
     const reqRuntime = runtime;
     const reqProfile = profile;
-    const isCurrent = () =>
-      runtimeRef.current === reqRuntime && profileRef.current === reqProfile;
+    const version = pinVersionRef.current;
+    const isCurrent = () => listAliveRef.current && ownerRef.current === owner &&
+      pinVersionRef.current === version && runtimeRef.current === reqRuntime && profileRef.current === reqProfile;
+    if (!isCurrent()) return;
     try {
       const response = await fetch(
         `/api/hermes/pins?profile=${encodeURIComponent(reqProfile)}`,
@@ -156,24 +175,34 @@ export function useHermesSessions({
       // than blocking the session list.
       if (isCurrent()) console.warn('[hermes] failed to load pins', error);
     }
-  }, [runtime, profile]);
+  }, [runtime, profile, owner]);
 
   useEffect(() => {
     refreshPins();
   }, [refreshPins]);
 
   const refreshSessions = useCallback(
-    async (search = queryRef.current) => {
+    async (search) => {
       const reqRuntime = runtime;
       const reqProfile = profile;
+      const cacheProfile = reqProfile || 'default';
+      if (!listAliveRef.current || runtimeRef.current !== reqRuntime || profileRef.current !== reqProfile) return;
+      if (search !== undefined) submittedQueryRef.current = String(search || '').trim();
+      const submitted = submittedQueryRef.current;
+      const generation = ++listGenerationRef.current;
+      cancelPrefetch();
       const isCurrent = () =>
+        listAliveRef.current && listGenerationRef.current === generation &&
         runtimeRef.current === reqRuntime && profileRef.current === reqProfile;
-      const searching = Boolean(String(search || '').trim());
+      const searching = Boolean(submitted);
       // Local-first: cached session list renders immediately (never for search
       // results — those are always live).
       if (!searching) {
+        await listWritesRef.current.get(cacheProfile)?.catch(() => {});
+        if (!isCurrent()) return;
         const cached = await readSessionList(cacheStore(), reqProfile);
         if (isCurrent() && cached?.sessions?.length) {
+          setSearching(false);
           setSessions(cached.sessions);
           setSessionsError(null);
         }
@@ -183,7 +212,7 @@ export function useHermesSessions({
       setSessionsError(null);
       try {
         if (searching) {
-          const result = await runtime.sessions.search(String(search).trim());
+          const result = await runtime.sessions.search(submitted);
           if (isCurrent()) {
             setSearching(true);
             // Search endpoint returns { results: [...] }; list returns
@@ -202,8 +231,19 @@ export function useHermesSessions({
           if (isCurrent()) {
             setSearching(false);
             setSessions(list);
-            await writeSessionList(cacheStore(), list, reqProfile);
-            scheduleTranscriptPrefetch(list);
+            const previous = listWritesRef.current.get(cacheProfile);
+            const write = (previous || Promise.resolve()).catch(() => {}).then(() => {
+              if (isCurrent()) return writeSessionList(cacheStore(), list, reqProfile);
+            });
+            listWritesRef.current.set(cacheProfile, write);
+            try {
+              await write;
+            } finally {
+              if (listWritesRef.current.get(cacheProfile) === write) {
+                listWritesRef.current.delete(cacheProfile);
+              }
+            }
+            if (isCurrent()) scheduleTranscriptPrefetch(list);
           }
         }
       } catch (error) {
@@ -212,20 +252,24 @@ export function useHermesSessions({
         if (isCurrent()) setSessionsLoading(false);
       }
     },
-    [cacheStore, profile, runtime, scheduleTranscriptPrefetch],
+    [cacheStore, cancelPrefetch, profile, runtime, scheduleTranscriptPrefetch],
   );
 
   const renameSession = useCallback(
     async (sessionId, title) => {
+      if (!listAliveRef.current || ownerRef.current !== owner) return;
       await runtime.sessions.rename(sessionId, title);
+      if (!listAliveRef.current || ownerRef.current !== owner) return;
       await refreshSessions();
     },
-    [refreshSessions, runtime],
+    [refreshSessions, runtime, owner],
   );
 
   const removeSession = useCallback(
     async (sessionId) => {
+      if (!listAliveRef.current || ownerRef.current !== owner) return;
       await runtime.sessions.delete(sessionId);
+      if (!listAliveRef.current || ownerRef.current !== owner) return;
       // Best-effort cleanup so deleted sessions don't leave stale pins.
       if (pinnedIdsRef.current.includes(sessionId)) {
         try {
@@ -233,7 +277,7 @@ export function useHermesSessions({
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              profile: profileRef.current,
+              profile,
               sessionId,
               pinned: false,
             }),
@@ -241,16 +285,20 @@ export function useHermesSessions({
         } catch (error) {
           console.warn('[hermes] failed to unpin deleted session', error);
         }
+        if (!listAliveRef.current || ownerRef.current !== owner) return;
+        pinVersionRef.current += 1;
         const next = pinnedIdsRef.current.filter((id) => id !== sessionId);
         pinnedIdsRef.current = next;
         setPinnedIds(next);
       }
       await refreshSessions();
     },
-    [refreshSessions, runtime],
+    [refreshSessions, runtime, profile, owner],
   );
 
   const togglePin = useCallback(async (sessionId) => {
+    if (!listAliveRef.current || ownerRef.current !== owner) return;
+    const version = ++pinVersionRef.current;
     const current = pinnedIdsRef.current;
     const wasPinned = current.includes(sessionId);
     const next = wasPinned
@@ -264,7 +312,7 @@ export function useHermesSessions({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          profile: profileRef.current,
+          profile,
           sessionId,
           pinned: !wasPinned,
         }),
@@ -275,11 +323,12 @@ export function useHermesSessions({
         );
       }
     } catch (error) {
+      if (!listAliveRef.current || ownerRef.current !== owner || pinVersionRef.current !== version) return;
       pinnedIdsRef.current = current;
       setPinnedIds(current);
       console.warn('[hermes] pin toggle failed', error);
     }
-  }, []);
+  }, [owner, profile]);
 
   return {
     sessions,

@@ -3,6 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
+  Brain,
   CornerUpRight,
   ListPlus,
   Loader2,
@@ -12,17 +13,20 @@ import {
   SendHorizontal,
   Square,
 } from 'lucide-react';
+import RunActivity from './RunActivity';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import {
   ATTACH_ACCEPT,
+  extractPastedImages,
+  isPastedImage,
   readDroppedFiles,
   stageAttachments,
 } from '@/lib/hermes/attachments';
 import { curateCommandPalette, composerKeyAction } from '@/lib/hermes/commandStatus';
 import { eligibleBusyInput } from '@/lib/hermes/busyInput';
-import { restoreSubmissionFiles } from '@/lib/hermes/submissionOwnership';
+import { restoreSubmissionFiles, submissionFileError } from '@/lib/hermes/submissionOwnership';
 import { VOICE_MAX_SECONDS } from '@/lib/hermes/voiceRecording';
 import useVoiceDictation from '@/hooks/useVoiceDictation';
 import ComposerGrip from '@/components/chat/ComposerGrip';
@@ -35,8 +39,22 @@ function isFileDrag(event) {
   return Array.from(event.dataTransfer?.types || []).includes('Files');
 }
 
+function AttachmentThumbnail({ file }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    if (!file.type.startsWith('image/')) return undefined;
+    const next = URL.createObjectURL(file);
+    setUrl(next);
+    return () => URL.revokeObjectURL(next);
+  }, [file]);
+  return url ? <img src={url} alt="" className="mr-1 h-8 w-8 rounded object-cover" /> : null;
+}
+
 export default function Composer({
   value,
+  attachmentOwner,
+  attachmentIsCurrent,
+  attachmentStillOwned,
   onChange,
   onSend,
   onQueue,
@@ -47,6 +65,7 @@ export default function Composer({
   disabled,
   offline,
   chatState,
+  displayStatus,
   commandNotice,
   commandCatalog,
   models,
@@ -59,6 +78,10 @@ export default function Composer({
   modelQueued,
   modelNotice,
   onSwitchModel,
+  draftReasoning,
+  onReasoningChange,
+  reasoningChanging,
+  reasoningError,
   liveVoice,
   composerHeight,
   onComposerHeightChange,
@@ -74,6 +97,8 @@ export default function Composer({
   const filesRef = useRef(files);
   filesRef.current = files;
   const [fileError, setFileError] = useState('');
+  const [pasteError, setPasteError] = useState('');
+  const pasteBlocked = Boolean(pasteError);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [paletteClosed, setPaletteClosed] = useState(false);
@@ -101,12 +126,14 @@ export default function Composer({
     el.style.height = `${el.scrollHeight}px`;
   }, [value, manualHeight]);
 
+  const owned = () => !attachmentIsCurrent || attachmentIsCurrent(attachmentOwner);
+
   const voice = useVoiceDictation({
     offline,
     disabled,
     busy: running,
-    onPartial: ({ merged }) => onChange?.(merged),
-    onReset: (baseText) => onChange?.(baseText),
+    onPartial: ({ merged }) => { if (owned()) onChange?.(merged); },
+    onReset: (baseText) => { if (owned()) onChange?.(baseText); },
   });
   const { voiceState, voiceError, elapsed, micEnabled } = voice;
 
@@ -118,6 +145,7 @@ export default function Composer({
   const canSend =
     !disabled &&
     !sending &&
+    !pasteBlocked &&
     !modelSwitching &&
     !offline &&
     !running &&
@@ -126,7 +154,7 @@ export default function Composer({
     (Boolean(value.trim()) || files.length > 0);
 
   async function handleSend() {
-    if (!canSend || sendingRef.current) return;
+    if (!canSend || sendingRef.current || !owned()) return;
     sendingRef.current = true;
     setSending(true);
     voice.freeze();
@@ -138,14 +166,17 @@ export default function Composer({
     try {
       await onSend?.(value, pending);
     } catch (error) {
+      if (attachmentStillOwned && !attachmentStillOwned(attachmentOwner)) return;
       const outcome = restoreSubmissionFiles(error, pending, filesRef.current);
       filesRef.current = outcome.files;
       setFiles(outcome.files);
-      setFileError(outcome.message);
+      setFileError((currentError) => submissionFileError(currentError, outcome.message));
     } finally {
-      setProcessingFiles([]);
-      sendingRef.current = false;
-      setSending(false);
+      if (!attachmentStillOwned || attachmentStillOwned(attachmentOwner)) {
+        setProcessingFiles([]);
+        sendingRef.current = false;
+        setSending(false);
+      }
     }
   }
 
@@ -156,6 +187,7 @@ export default function Composer({
     liveVoiceActive: Boolean(liveVoice?.active),
     disabled: Boolean(disabled),
     offline: Boolean(offline),
+    pasteBlocked: Boolean(pasteBlocked),
   };
   const canBusy = eligibleBusyInput({
     state: chatState, context: busyContext, text: value,
@@ -163,7 +195,7 @@ export default function Composer({
   }).ok;
 
   function handleBusy(action) {
-    if (!canBusy || sendingRef.current) return;
+    if (!canBusy || sendingRef.current || !owned()) return;
     if (action === 'queue') onQueue?.(value, busyContext);
     else if (action === 'steer') onSteer?.(value, busyContext);
   }
@@ -192,13 +224,19 @@ export default function Composer({
   }
 
   function addIncomingFiles(incoming, extraErrors = []) {
+    if (!owned()) return;
     const { files: nextFiles, errors } = stageAttachments(
       filesRef.current,
       incoming,
     );
     const allErrors = [...extraErrors, ...errors];
+    if (allErrors.length && [...filesRef.current, ...incoming].some(isPastedImage)) {
+      setPasteError(allErrors.join(' '));
+      return;
+    }
+    filesRef.current = nextFiles;
     setFiles(nextFiles);
-    setFileError(allErrors.join(' '));
+    if (!pasteBlocked || allErrors.length) setFileError(allErrors.join(' '));
   }
 
   function resetFileDrag() {
@@ -250,11 +288,30 @@ export default function Composer({
         addIncomingFiles(droppedFiles, errors);
       })
       .catch(() => {
+        if (!owned()) return;
         setFileError('Could not read the dropped files.');
       });
   }
 
+  function handlePaste(event) {
+    if (!owned()) return;
+    const { files: pasted, errors, recognized } = extractPastedImages(event.clipboardData);
+    if (!recognized) return;
+    const hasText = Array.from(event.clipboardData?.types || []).some((type) => type === 'text/plain' || type === 'text/html');
+    if (!hasText) event.preventDefault();
+    const staged = stageAttachments(filesRef.current, pasted);
+    if (attachmentsUnavailable || errors.length || staged.errors.length) {
+      setPasteError([...errors, ...staged.errors, ...(attachmentsUnavailable ? ['Attachments are unavailable right now.'] : [])].join(' '));
+      return;
+    }
+    setPasteError('');
+    filesRef.current = staged.files;
+    setFiles(staged.files);
+    setFileError('');
+  }
+
   function handleFileSelection(event) {
+    if (!owned()) return;
     const selected = Array.from(event.target.files || []);
     addIncomingFiles(selected);
     event.target.value = '';
@@ -263,7 +320,7 @@ export default function Composer({
   return (
     <div
       data-layout="chat-composer"
-      className="chat-composer @container relative flex min-h-0 max-h-full flex-col border-t border-[var(--border)] bg-[var(--surface-card)] px-2 pt-1 sm:px-3"
+      className="chat-composer @container relative flex min-h-0 max-h-full flex-col border-t border-[var(--border)] bg-[var(--surface-card)] px-2 pt-2 sm:px-3 sm:pt-3"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -282,8 +339,10 @@ export default function Composer({
         </div>
       ) : null}
       <div data-composer-auxiliary data-scroll-region="chat-composer-notices" className="chat-composer-auxiliary min-h-0 overflow-auto">
+        <RunActivity state={chatState} status={displayStatus} />
         {modelNotice ? <div role="status" className="mb-2 whitespace-pre-wrap break-words text-xs text-[var(--text-secondary)]">{modelNotice}</div> : null}
         {commandNotice ? <div role="status" className="mb-2 whitespace-pre-wrap break-words text-xs text-[var(--text-secondary)]">{commandNotice}</div> : null}
+        {reasoningError ? <div role="alert" className="mb-2 break-words text-xs text-[var(--error)]">{reasoningError}</div> : null}
         {query != null && !paletteClosed && (
           <div role="status" className="text-xs text-[var(--text-secondary)]">
             {!commandCatalog && 'Skill and plugin catalog unavailable or loading.'}
@@ -292,7 +351,7 @@ export default function Composer({
         )}
         {(offline ||
           voiceError ||
-          fileError ||
+          fileError || pasteError ||
           voiceState === 'recording' ||
           liveVoice?.active ||
           liveVoice?.error) && (
@@ -324,6 +383,11 @@ export default function Composer({
             {voiceError ? (
               <span className="text-[var(--error)]">{voiceError}</span>
             ) : null}
+            {pasteError ? (
+              <span aria-live="polite" className="text-[var(--error)]">
+                {pasteError} <button type="button" className="underline" onClick={() => setPasteError('')}>Dismiss</button>
+              </span>
+            ) : null}
             {fileError ? (
               <span aria-live="polite" className="text-[var(--error)]">
                 {fileError}
@@ -345,13 +409,17 @@ export default function Composer({
           <div className="mb-2 flex flex-wrap gap-2">
             {files.map((file, index) => (
               <Badge key={`${file.name}-${index}`} variant="secondary">
+                <AttachmentThumbnail file={file} />
                 {file.name}
                 <button
                   type="button"
                   className="ml-1 opacity-70 hover:opacity-100"
-                  onClick={() =>
-                    setFiles((current) => current.filter((_, i) => i !== index))
-                  }
+                  aria-label={`Remove ${file.name}`}
+                  onClick={() => {
+                    const next = filesRef.current.filter((_, i) => i !== index);
+                    filesRef.current = next;
+                    setFiles(next);
+                  }}
                 >
                   ×
                 </button>
@@ -384,7 +452,7 @@ export default function Composer({
         onChange={onComposerHeightChange}
         onReset={() => onComposerHeightChange?.(null)}
       />
-      <div className="flex min-h-0 flex-col gap-0.5">
+      <div data-layout="chat-compose-surface" className="flex min-h-0 flex-col gap-0.5 rounded-xl bg-[var(--surface-container-low)] px-1.5 pb-1.5 focus-within:ring-2 focus-within:ring-[var(--accent)]">
         <input
           ref={fileRef}
           type="file"
@@ -401,6 +469,7 @@ export default function Composer({
           value={value}
           onChange={(event) => handleDraftChange(event.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={handlePaste}
           disabled={disabled || offline || voiceState === 'recording'}
           placeholder={
             offline
@@ -411,12 +480,12 @@ export default function Composer({
           }
           aria-label="Message Hermes"
           title={running ? 'Enter to queue, Shift+Enter for a new line' : 'Enter to send, Shift+Enter for a new line'}
-          className="chat-draft chat-plain min-h-9 resize-none overflow-y-auto bg-[var(--surface-container-low)] px-2 py-2 text-base sm:text-sm"
+          className="chat-draft chat-plain min-h-9 resize-none overflow-y-auto border-0 bg-transparent px-2 py-2 text-base focus:border-0 focus:ring-0 sm:text-sm"
           data-manual-height={manualHeight != null ? '' : undefined}
           style={manualHeight != null ? { height: manualHeight } : undefined}
           rows={1}
         />
-        <div data-layout="chat-composer-controls" className="flex shrink-0 items-center gap-0.5">
+        <div data-layout="chat-composer-controls" className="flex shrink-0 items-center gap-0 @min-[28rem]:gap-0.5">
           <Button
             type="button"
             size="icon"
@@ -504,42 +573,58 @@ export default function Composer({
             disabled={disabled || offline || modelQueued || sending}
             onSelect={onSwitchModel}
           />
+          <label className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-container-high)] has-disabled:hover:bg-transparent has-disabled:[&>svg]:opacity-50 focus-within:ring-2 focus-within:ring-[var(--accent)] @min-[28rem]:w-auto @min-[28rem]:focus-within:ring-0">
+            <span className="sr-only">Reasoning level</span>
+            <Brain size={18} aria-hidden="true" className="@min-[28rem]:hidden" />
+            <select
+              aria-label="Reasoning level"
+              title={`Reasoning level: ${chatState.liveSessionId || chatState.storedSessionId ? (chatState.reasoningEffort ?? 'Reasoning unavailable') : (draftReasoning || 'Profile default')}${chatState.reasoningWire && chatState.reasoningWire !== chatState.reasoningEffort ? ` (sent as ${chatState.reasoningWire})` : ''}`}
+              value={chatState.liveSessionId || chatState.storedSessionId ? (chatState.reasoningEffort ?? '') : draftReasoning}
+              disabled={disabled || offline || running || busySubmitting || sending || modelSwitching || modelQueued || reasoningChanging || Boolean((chatState.liveSessionId || chatState.storedSessionId) && chatState.reasoningEffort === null)}
+              onChange={(event) => onReasoningChange(event.target.value)}
+              className="absolute inset-0 h-9 w-full cursor-pointer border-0 opacity-0 @min-[28rem]:static @min-[28rem]:w-auto @min-[28rem]:rounded-lg @min-[28rem]:bg-transparent @min-[28rem]:px-2 @min-[28rem]:text-xs @min-[28rem]:opacity-100 @min-[28rem]:hover:bg-[var(--surface-container-high)] @min-[28rem]:hover:text-[var(--text-primary)] @min-[28rem]:focus-visible:outline-none @min-[28rem]:focus-visible:ring-2 @min-[28rem]:focus-visible:ring-[var(--accent)] disabled:cursor-default @min-[28rem]:disabled:opacity-50"
+            >
+              <option value="" disabled={Boolean(chatState.liveSessionId || chatState.storedSessionId)}>{chatState.liveSessionId || chatState.storedSessionId ? (chatState.reasoningEffort === null ? 'Reasoning unavailable' : 'Provider default') : 'Profile default'}</option>
+              {['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(level => <option key={level} value={level}>{level}</option>)}
+            </select>
+          </label>
+
           <div className="flex-1" />
           {running ? (
             <>
               <Button
                 size="icon"
-                className="shrink-0 @min-[32rem]:w-auto @min-[32rem]:px-3"
+                className="shrink-0 @min-[40rem]:w-auto @min-[40rem]:px-3"
                 disabled={!canBusy}
                 onClick={() => handleBusy('queue')}
                 aria-label="Queue next"
                 title="Queue next (Enter)"
               >
                 <ListPlus size={16} />
-                <span className="hidden text-xs @min-[32rem]:inline">Queue next</span>
+                <span className="hidden text-xs @min-[40rem]:inline">Queue next</span>
               </Button>
               <Button
                 size="icon"
                 variant="secondary"
-                className="shrink-0 @min-[32rem]:w-auto @min-[32rem]:px-3"
+                className="shrink-0 @min-[40rem]:w-auto @min-[40rem]:px-3"
                 disabled={!canBusy}
                 onClick={() => handleBusy('steer')}
                 aria-label="Steer current"
                 title="Steer the current response"
               >
                 <CornerUpRight size={16} />
-                <span className="hidden text-xs @min-[32rem]:inline">Steer current</span>
+                <span className="hidden text-xs @min-[40rem]:inline">Steer current</span>
               </Button>
               <Button
                 size="icon"
                 variant="destructive"
-                className="shrink-0 @min-[32rem]:w-auto @min-[32rem]:px-3"
+                className="shrink-0 @min-[40rem]:w-auto @min-[40rem]:px-3"
                 onClick={() => onStop?.()}
                 aria-label="Stop"
                 title="Stop the current response (may discard queued input)"
               >
                 <Square size={16} />
-                <span className="hidden text-xs @min-[32rem]:inline">Stop</span>
+                <span className="hidden text-xs @min-[40rem]:inline">Stop</span>
               </Button>
             </>
           ) : (

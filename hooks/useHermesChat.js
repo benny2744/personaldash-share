@@ -14,10 +14,10 @@ import { sessionReadinessReducer } from '@/lib/hermes/sessionReadiness';
 import { runExtensionCommand } from '@/lib/hermes/extensionCommands';
 import { parseChatInput, selectRunStatus } from '@/lib/hermes/commandStatus';
 import { createCommandCatalogCache } from '@/lib/hermes/commandCatalogCache';
-import { submitTurn } from '@/lib/hermes/submitTurn';
+import { finishAcknowledgedTurn, isSubmissionEvidence, submitTurn } from '@/lib/hermes/submitTurn';
 import { busyPendingForView, releaseBusyPending, runBusyInput } from '@/lib/hermes/busyInput';
-import { consumeOriginDraft, supersededSubmissionError } from '@/lib/hermes/submissionOwnership';
-import { prepareAttachments } from '@/lib/hermes/attachments';
+import { createDraftMemory, submissionIsCurrent, supersededSubmissionError } from '@/lib/hermes/submissionOwnership';
+import { isPastedImage, prepareAttachments } from '@/lib/hermes/attachments';
 import { flushCompletedTranscript, reconcileTranscript } from '@/lib/hermes/transcriptSync';
 import { canonicalCommitMatches, canonicalRefreshEligible, createIdleCanonicalRefresh } from '@/lib/hermes/idleCanonicalRefresh';
 import { fetchCanonicalRestSnapshot, findCanonicalVoiceReply, voiceTurnOwnership } from '@/lib/hermes/canonicalRefresh';
@@ -29,8 +29,6 @@ import {
 } from '@/lib/hermes/modelSwitch';
 import {
   loadDraft,
-  loadDraftStrict,
-  clearDraftStrict,
   loadPanelState,
   saveDraft,
   savePanelState,
@@ -61,6 +59,12 @@ export function useHermesChat() {
   const draftRevisionRef = useRef(0);
   const [commandNotice, setCommandNotice] = useState('');
   const sendLockRef = useRef(false);
+  const submissionEvidenceRef = useRef(null);
+  const pendingRebindRef = useRef(null);
+  const transportGenerationRef = useRef(0);
+  const eventSequenceRef = useRef(0);
+  const hydrationRef = useRef(null);
+  const reconnectOriginRef = useRef(null);
   const busyCanonicalScopeRef = useRef(null);
   const canonicalRefreshDriverRef = useRef(null);
   const pendingCanonicalCommitRef = useRef(null);
@@ -113,30 +117,49 @@ export function useHermesChat() {
   const stateRef = useRef(state);
   const resumeSessionRef = useRef(null);
   const sessionGenRef = useRef(0);
+  const [attachmentOwner, setAttachmentOwner] = useState(0);
+  const attachmentOwnerRef = useRef(0);
+  const invalidateAttachmentOwner = useCallback(() => {
+    attachmentOwnerRef.current += 1;
+    setAttachmentOwner(attachmentOwnerRef.current);
+  }, []);
   // True while a session switch (resume/create) is in flight: sendMessage and
   // sendLiveTurn refuse to run, and the composer is disabled, so a typed
   // message can never land in the session being left.
   const switchingRef = useRef(false);
+  const unverifiedOwnerRef = useRef(false);
+  const [unverifiedOwner, setUnverifiedOwner] = useState(false);
+  const [draftReasoning, setDraftReasoning] = useState('');
+  const draftReasoningRef = useRef('');
+  const reasoningLockRef = useRef(false);
+  const [reasoningOperation, setReasoningOperation] = useState(null);
+  const [reasoningError, setReasoningError] = useState(null);
   const [switchOwner, dispatchReadiness] = useReducer(sessionReadinessReducer, null);
-  // Default model for sessions created without an explicit picker choice: the
-  // fast tier (resolved in useHermesModels below). Ref because createSession
-  // is defined before that hook runs; synced via effect.
-  const defaultModelRef = useRef(null);
   // Stable settle handle for sends: resolves when an in-flight model switch
   // finishes, so a submitted turn always runs on the picked model. Declared
   // with the other refs; synced from modelsApi via effect below.
   const settleModelSwitchRef = useRef(null);
-  // True while the model catalog / tier registry is still loading. createSession
-  // waits (bounded) on this so a fresh page's first message deterministically
-  // gets the fast default instead of silently staying on the profile default.
-  const modelsLoadingRef = useRef(true);
   // Generation boundary for profile switches: every async continuation
   // captures the current profile generation and abandons work if it changed.
   const profileGenRef = useRef(0);
+  // Memory remains authoritative across navigation and storage failures.
+  const draftMemoryRef = useRef(null);
+  if (!draftMemoryRef.current) draftMemoryRef.current = createDraftMemory({
+    load: (key, owner) => loadDraft(owner ? `profile:${encodeURIComponent(owner)}:${key}` : key),
+    save: (key, value, owner) => saveDraft(owner ? `profile:${encodeURIComponent(owner)}:${key}` : key, value),
+  });
+  const readViewDraft = (key) => draftMemoryRef.current.read(busyViewRef.current.profile, key);
+  const writeViewDraft = (key, value) => draftMemoryRef.current.write(busyViewRef.current.profile, key, value);
   const [sessionTransitions] = useState(() => createSessionTransitions({
     sessionGenRef, switchingRef, dispatch, dispatchReadiness,
     getState: () => stateRef.current,
-    restoreDraft: (key) => setDraft(loadDraft(key)),
+    restoreDraft: (key) => setDraft(readViewDraft(key)),
+    onUnsafeRestore: () => {
+      invalidateAttachmentOwner();
+      unverifiedOwnerRef.current = true;
+      setUnverifiedOwner(true);
+      setDraft('');
+    },
   }));
   const transcriptWriteTimer = useRef(null);
   const cacheStoreRef = useRef(null);
@@ -227,7 +250,12 @@ export function useHermesChat() {
     ? catalogResult.catalog : null;
 
   const handleConnectionState = useCallback((connectionState) => {
+    if (busyViewRef.current.runtime !== runtime) return;
     catalogCacheRef.current.invalidate(runtime);
+    if (connectionState === 'open' || connectionState === 'closed' || connectionState === 'error') {
+      transportGenerationRef.current += 1;
+      if (connectionState !== 'open') hydrationRef.current = null;
+    }
     if (connectionState === 'open') {
       setCatalogRevision((revision) => revision + 1);
       if (busyViewRef.current.runtime === runtime) setCanonicalRefreshSignal((value) => value + 1);
@@ -237,6 +265,43 @@ export function useHermesChat() {
 
   const handleGatewayEvent = useCallback(
     (event) => {
+      if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
+      // GatewayClient forwards frame.params unchanged; session-mutating events
+      // without a top-level session_id cannot be attributed to this binding.
+      if (!event?.session_id && (/^(message|tool|session|subagent|thinking|reasoning)\./.test(event?.type || '') || event?.type === 'error')) return;
+      const pendingHydration = hydrationRef.current;
+      if (pendingHydration && !pendingHydration.bound && pendingHydration.runtime === runtime &&
+          pendingHydration.profile === profile && pendingHydration.transport === transportGenerationRef.current &&
+          pendingHydration.generation === sessionGenRef.current && event?.session_id &&
+          (/^(message|tool|session|subagent|thinking|reasoning)\./.test(event.type || '') || event.type === 'error')) {
+        pendingHydration.lastSequence = ++eventSequenceRef.current;
+        pendingHydration.count = Math.min(pendingHydration.count + 1, 129);
+        if (pendingHydration.events.length < 128) pendingHydration.events.push(event);
+        else if (event.type === 'message.complete' || event.type === 'tool.start' || event.type === 'tool.complete' || event.type === 'error' ||
+                 (event.type === 'session.info' && event.payload?.running === false)) {
+          let replace = pendingHydration.events.findIndex(item => !['message.complete', 'tool.start', 'tool.complete', 'error'].includes(item.type) &&
+            !(item.type === 'session.info' && item.payload?.running === false));
+          if (replace < 0) replace = pendingHydration.events.findIndex(item => item.type === 'tool.start');
+          if (replace < 0) replace = pendingHydration.events.findIndex(item => item.type !== 'message.complete' && item.type !== 'error' && !(item.type === 'session.info' && item.payload?.running === false));
+          if (replace < 0 && (event.type === 'message.complete' || event.type === 'error')) replace = 0;
+          if (replace >= 0) {
+            pendingHydration.events.splice(replace, 1);
+            pendingHydration.events.push(event);
+          }
+        }
+        return;
+      }
+      if (event?.session_id && !stateRef.current.liveSessionId && !stateRef.current.switchingFromSessionId) return;
+      if (event?.session_id && stateRef.current.liveSessionId && event.session_id !== stateRef.current.liveSessionId) return;
+      const sequence = ++eventSequenceRef.current;
+      const hydration = hydrationRef.current;
+      if (hydration && hydration.runtime === runtime && hydration.profile === profile &&
+          hydration.transport === transportGenerationRef.current && hydration.generation === sessionGenRef.current &&
+          event?.session_id && (!hydration.liveId || event.session_id === hydration.liveId) &&
+          /^(message|tool|session|subagent|thinking|reasoning|approval|clarify|sudo|secret)\./.test(event.type || '')) {
+        hydration.lastSequence = sequence;
+        hydration.count = Math.min(hydration.count + 1, 129);
+      }
       modelsApiRef.current?.handleModelEvent(event);
       if (event?.type === 'skills.changed' || event?.type === 'commands.catalog.changed' || event?.type === 'catalog.changed') {
         catalogCacheRef.current.invalidate(runtime);
@@ -247,6 +312,10 @@ export function useHermesChat() {
           busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile) {
         setCanonicalRefreshSignal((value) => value + 1);
       }
+      const submission = submissionEvidenceRef.current;
+      if (submission && submission.runtime === runtime && busyViewRef.current.runtime === runtime &&
+          submission.current() && (!event?.session_id || submission.sessionId === event.session_id) &&
+          isSubmissionEvidence(event, submission)) submission.observed = true;
       dispatch({ type: 'event', payload: event });
       // Write-through: snapshot the transcript when a turn completes
       // (debounced — streaming deltas never hit the cache). Gateway events
@@ -314,40 +383,46 @@ export function useHermesChat() {
     removeSession: removeSessionFromList,
   } = sessionsApi;
 
-  const createSession = useCallback(async () => {
+  const createSession = useCallback(async ({ preserveAttachmentOwner = false } = {}) => {
+    hydrationRef.current = null;
+    const fromNew = !unverifiedOwnerRef.current && !stateRef.current.storedSessionId && !stateRef.current.switching;
     const transition = sessionTransitions.begin();
     const draftRevision = draftRevisionRef.current;
+    let createdOnTransport = false;
     try {
       await ensureConnected();
       if (!transition.isCurrent()) return null;
-      // Explicit picker choice wins; otherwise the chat default (fast tier).
-      // Fresh page → first message can race the catalog/tier load; without a
-      // resolved default no post-bind switch runs and the chat silently stays
-      // on the profile default. Wait briefly for the catalog to settle; if it
-      // never does (e.g. the tier fetch failed), proceed rather than block.
-      if (!pendingModelRef.current) {
-        const deadline = Date.now() + 2500;
-        while (
-          !defaultModelRef.current &&
-          modelsLoadingRef.current &&
-          Date.now() < deadline
-        ) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          if (!transition.isCurrent()) return null;
-        }
-      }
-      // Falls back to the Hermes profile default when neither is resolved yet.
-      const pending = pendingModelRef.current || defaultModelRef.current;
-      const created = await createSessionWithModel(runtime.sessions, pending, transition.isCurrent);
+      // Only an explicit picker choice overrides the Hermes profile default.
+      const pending = pendingModelRef.current;
+      const pendingReasoning = draftReasoningRef.current;
+      // A failed create RPC does not prove that the gateway kept its prior binding.
+      createdOnTransport = true;
+      const created = await createSessionWithModel(runtime.sessions, pending, transition.isCurrent, pendingReasoning);
       if (!created || !transition.isCurrent()) return null;
       const { result, createdWithOverride, desiredProvider } = created;
+      const liveId = result?.session_id;
+      const topOwner = result?.stored_session_id;
+      const nestedOwner = result?.info?.stored_session_id;
+      if (typeof liveId !== 'string' || !liveId.trim() ||
+          !(typeof (topOwner || nestedOwner) === 'string' && (topOwner || nestedOwner).trim()) ||
+          (topOwner && nestedOwner && topOwner !== nestedOwner)) {
+        throw new Error('Session identity could not be verified.');
+      }
+      const owner = topOwner || nestedOwner;
+      if (!preserveAttachmentOwner) invalidateAttachmentOwner();
+      unverifiedOwnerRef.current = false;
+      setUnverifiedOwner(false);
       transition.bind({
-        liveSessionId: result.session_id,
-        storedSessionId: result.stored_session_id || result.session_id,
+        liveSessionId: liveId,
+        storedSessionId: owner,
         title: result.info?.title || 'New chat',
         model: result.info?.model,
         provider: result.info?.provider,
+        reasoningEffort: result.info?.reasoning_effort,
+        reasoningWire: result.info?.reasoning_effort_wire,
       });
+      draftReasoningRef.current = '';
+      setDraftReasoning('');
       // Some provider/model pairs only resolve in the switch RPC.
       // Use the same confirmation flow and keep any unsent draft if refused.
       let modelSwitchBlocked = null;
@@ -355,7 +430,7 @@ export function useHermesChat() {
           (!createdWithOverride && desiredProvider && result.info?.provider !== desiredProvider))) {
         const switched = await modelsApiRef.current.switchModel(
           { ...pending, provider: desiredProvider },
-          { sessionId: result.session_id },
+          { sessionId: result.session_id, reasoningEffort: pendingReasoning },
         );
         if (switched.status === 'failed' || switched.status === 'cancelled') {
           modelSwitchBlocked = switched.message || 'Model switch cancelled. Your message is still in the draft.';
@@ -363,24 +438,33 @@ export function useHermesChat() {
       }
       if (!transition.isCurrent()) return null;
       dispatch({ type: 'history.loaded', payload: { messages: [], fresh: true } });
-      if (draftRevision === draftRevisionRef.current) setDraft(loadDraft('new'));
+      if (draftRevision === draftRevisionRef.current) {
+        const newDraft = fromNew ? readViewDraft('new') : '';
+        if (fromNew && !preserveAttachmentOwner) {
+          writeViewDraft(owner, newDraft);
+          writeViewDraft('new', '');
+        }
+        setDraft(newDraft);
+      }
       if (pendingModelRef.current?.id) setPendingModel(null);
       // Sidebar cache failures must not undo a successfully created binding.
       try { await refreshSessions(); } catch { /* sidebar can refresh later */ }
       if (!transition.isCurrent()) return null;
-      return { ...result, generation: transition.generation, modelSwitchBlocked };
+      return { ...result, stored_session_id: owner, generation: transition.generation, modelSwitchBlocked };
     } catch (error) {
-      transition.restore(`Could not create session — ${error?.message || error}`);
+      transition.restore(`Could not create session — ${error?.message || error}`, { unsafe: createdOnTransport || unverifiedOwnerRef.current });
       throw error;
     } finally {
       transition.finish();
     }
   }, [
     sessionTransitions,
+    invalidateAttachmentOwner,
     ensureConnected,
     refreshSessions,
     runtime,
     setPendingModel,
+    setDraftReasoning,
   ]);
 
   // Rehydrate prompts the client missed while detached. `session.resume`
@@ -411,6 +495,7 @@ export function useHermesChat() {
       dispatch({
         type: 'serverRequest.prompt',
         payload: {
+          snapshot: true,
           request: {
             id: request.id,
             method: request.method,
@@ -450,6 +535,10 @@ export function useHermesChat() {
       if (params?.session_id !== stateRef.current.liveSessionId) {
         return undefined;
       }
+      const hydration = hydrationRef.current;
+      if (hydration?.bound && hydration.liveId === params.session_id && hydration.generation === sessionGenRef.current) {
+        hydration.lastSequence = ++eventSequenceRef.current;
+      }
       dispatch({
         type: 'serverRequest.prompt',
         payload: { request: { id, method, params: params || {} } },
@@ -460,33 +549,33 @@ export function useHermesChat() {
 
   const resumeSession = useCallback(
     async (sessionId, { afterDisconnect = false, reconnect = false } = {}) => {
+      const view = stateRef.current;
+      const prior = reconnect && view.switching && reconnectOriginRef.current
+        ? reconnectOriginRef.current : view;
+      if (!view.switching) reconnectOriginRef.current = view;
       const transition = sessionTransitions.begin({ reconnect });
-      const { isCurrent } = transition;
+      const finishRebind = reconnect ? pendingRebindRef.current?.(transition.generation, sessionId) : null;
+      let sameBinding = true;
+      let reboundLiveId = null;
+      hydrationRef.current = null;
+      const transitionCurrent = transition.isCurrent;
+      let hydration = null;
+      let restored = false;
+      let resumeIssued = false;
+      const isCurrent = () => transitionCurrent() && (!hydration ||
+        (hydrationRef.current === hydration && hydration.transport === transportGenerationRef.current &&
+         busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile));
       const openedAt = Date.now();
-      let warm = false;
+      const warm = false;
       let cached = null;
       setPendingModel(null);
       try {
-        // Local-first: render the cached snapshot before any network roundtrip.
-        cached = await readTranscript(cacheStore(), sessionId, profile);
-        if (cached && isCurrent()) {
-          warm = true;
-          dispatch({
-            type: 'history.loaded',
-            payload: {
-              messages: cached.messages,
-              title: cached.title,
-              fromCache: true,
-            },
-          });
-          markSync(cacheStore(), 'agent-open', {
-            warm: true,
-            openMs: Date.now() - openedAt,
-          });
-        }
-
         await ensureConnected();
         if (!isCurrent()) return null;
+        hydration = { runtime, profile, generation: transition.generation,
+          transport: transportGenerationRef.current, startSequence: eventSequenceRef.current,
+          lastSequence: eventSequenceRef.current, count: 0, liveId: null, owner: null, bound: false, events: [] };
+        hydrationRef.current = hydration;
 
         // Resolve to the live session tip (compression continuations branch the
         // id). resolveResumeTarget refuses delegate/branch/reset children, which
@@ -501,22 +590,65 @@ export function useHermesChat() {
 
         // Bind the live session via WS. The RPC history projection lacks DB ids,
         // so we ignore result.messages here and fetch authoritative REST rows.
+        resumeIssued = true;
         const result = await runtime.sessions.resume(targetId);
         if (!isCurrent()) return null;
 
-        const liveSessionId = result.session_id || targetId;
-        const storedSessionId =
-          result.stored_session_id ||
-          result.info?.stored_session_id ||
-          targetId;
+        const liveSessionId = result.session_id;
+        reboundLiveId = liveSessionId;
+        const topOwner = result.stored_session_id;
+        const nestedOwner = result.info?.stored_session_id;
+        const verified = Boolean(typeof liveSessionId === 'string' && liveSessionId.trim() &&
+          typeof (topOwner || nestedOwner) === 'string' && (topOwner || nestedOwner).trim() &&
+          !(topOwner && nestedOwner && topOwner !== nestedOwner));
+        const storedSessionId = verified ? (topOwner || nestedOwner) : null;
+        hydration.liveId = liveSessionId;
+        hydration.owner = storedSessionId;
+        sameBinding = Boolean(verified && prior.storedSessionId && prior.storedSessionId === storedSessionId && !unverifiedOwnerRef.current);
+        const pendingEvidence = reconnect && sameBinding ? prior : null;
+        if (!sameBinding) {
+          invalidateAttachmentOwner();
+          liveAliasesRef.current = {};
+          draftReasoningRef.current = '';
+          setDraftReasoning('');
+          setDraft(verified ? readViewDraft(storedSessionId) : '');
+          setCommandNotice(verified ? 'Attachments from the previous chat were detached. Reattach them if needed.' : 'Session identity could not be verified. Retry opening it or start a new chat; reattach files if needed.');
+        }
+        unverifiedOwnerRef.current = !verified;
+        setUnverifiedOwner(!verified);
+        if (!verified) {
+          dispatch({ type: 'reset.session' });
+          return null;
+        }
+        cached = await readTranscript(cacheStore(), storedSessionId, profile);
+        if (!isCurrent()) return null;
         const title = result.info?.title || result.title || cached?.title || '';
-
         transition.bind({
           liveSessionId, storedSessionId, title,
           model: result.info?.model,
           provider: result.info?.provider,
+          reasoningEffort: result.info?.reasoning_effort,
+          reasoningWire: result.info?.reasoning_effort_wire,
           ...(typeof result.running === 'boolean' ? { running: result.running } : {}),
         });
+        // Seed known tool identities before folding pre-bind observations. Only
+        // the verified binding may claim them; no gateway callbacks run again.
+        if (pendingEvidence) dispatch({ type: 'history.loaded', payload: {
+          messages: [], pendingEvidence, preserveActivity: true,
+        } });
+        hydration.bound = true;
+        if (sameBinding || !prior.liveSessionId || prior.liveSessionId !== liveSessionId) {
+          for (const event of hydration.events) {
+            if (event.session_id !== liveSessionId) continue;
+            const submission = submissionEvidenceRef.current;
+            if (sameBinding && submission?.runtime === runtime && submission.current() &&
+                isSubmissionEvidence(event, submission)) submission.observed = true;
+            dispatch({ type: 'event', payload: event });
+          }
+        }
+        hydration.events = [];
+        if (sameBinding && submissionEvidenceRef.current?.runtime === runtime)
+          submissionEvidenceRef.current.sessionId = liveSessionId;
 
         // One-shot usage snapshot: the ~1/s ticker only runs mid-turn, so a
         // resumed session would otherwise show nothing until the next prompt.
@@ -544,15 +676,31 @@ export function useHermesChat() {
         // the live usage ticker never reports (resumed + ended sessions).
         dispatch({ type: 'stats.cold', payload: sessionRow });
 
-        const reconciliation = await reconcileTranscript({
+        const identity = {};
+        let reconciliation = await reconcileTranscript({
           cached,
           sessionRow,
           storedSessionId,
+          profile,
           rpcMessages: result.messages,
           isCurrent,
           fetchMessages: runtime.sessions.getMessages,
+          identity,
         });
         if (!isCurrent()) return null;
+        // The reducer is the bounded live projection; no events are replayed.
+        // A burst makes the snapshot boundary uncertain, so attempt exactly one
+        // fresh full REST read and keep the observed projection either way.
+        const overflow = hydration.count > 128;
+        if (overflow) {
+          try {
+            reconciliation = await reconcileTranscript({
+              cached: null, sessionRow: null, storedSessionId: hydration.owner, profile,
+              isCurrent, fetchMessages: runtime.sessions.getMessages, identity,
+            });
+          } catch (error) { if (error?.code === 'HERMES_TRANSCRIPT_IDENTITY') throw error; /* Keep the first result and surface uncertainty. */ }
+          if (!isCurrent()) return null;
+        }
         if (reconciliation.status === 'rpc-fallback') {
           dispatch({
             type: 'history.loaded',
@@ -561,10 +709,13 @@ export function useHermesChat() {
               title,
               provisional: true,
               preserveActivity: true,
+              pendingEvidence,
+              preserveCurrentEvidence: hydration.lastSequence > hydration.startSequence,
+              hydrationUncertain: overflow || Boolean(pendingEvidence?.hydrationUncertain),
             },
           });
           dispatchPendingPrompts(result, liveSessionId);
-          setDraft(loadDraft(storedSessionId));
+          setDraft(readViewDraft(storedSessionId));
           return result;
         }
 
@@ -577,6 +728,9 @@ export function useHermesChat() {
             title,
             storedSessionId,
             preserveActivity: true,
+            pendingEvidence,
+            preserveCurrentEvidence: hydration.lastSequence > hydration.startSequence,
+            hydrationUncertain: overflow || Boolean(pendingEvidence?.hydrationUncertain),
           },
         });
         dispatchPendingPrompts(result, liveSessionId);
@@ -594,7 +748,7 @@ export function useHermesChat() {
             lastMessageId: cursor.lastMessageId,
             lastActivityAt: cursor.lastActivityAt,
           },
-          { aliases: [sessionId, targetId, liveSessionId], profile },
+          { profile },
         );
         if (!isCurrent()) return null;
         markSync(cacheStore(), 'agent-open', {
@@ -608,26 +762,38 @@ export function useHermesChat() {
           dispatch({ type: 'mark.interrupted', payload: { onlyIfUnsettled: true } });
         }
 
-        setDraft(loadDraft(storedSessionId));
+        setDraft(readViewDraft(storedSessionId));
         // The view and draft are already bound; sidebar refresh is nonfatal.
         try { await refreshSessions(); } catch { /* sidebar can refresh later */ }
         return result;
       } catch (error) {
-        transition.restore(`Could not open session — ${error?.message || error}`);
+        if (!transitionCurrent()) return null;
+        transition.restore(`Could not open session — ${error?.message || error}`, {
+          unsafe: resumeIssued || unverifiedOwnerRef.current,
+        });
+        restored = true;
         throw error;
       } finally {
+        const current = isCurrent();
+        if (!restored && transitionCurrent() && hydration && !hydration.bound && !current) {
+          transition.restore('Connection changed while opening the session. Retry to reconnect.', { unsafe: resumeIssued || unverifiedOwnerRef.current });
+        }
+        if (hydrationRef.current === hydration) hydrationRef.current = null;
         transition.finish();
+        finishRebind?.(sameBinding && current, reboundLiveId);
       }
     },
     [
       cacheStore,
       sessionTransitions,
+      invalidateAttachmentOwner,
       dispatchPendingPrompts,
       ensureConnected,
       profile,
       refreshSessions,
       runtime,
       setPendingModel,
+      setDraftReasoning,
     ],
   );
 
@@ -645,23 +811,31 @@ export function useHermesChat() {
 
   const sendMessage = useCallback(
     async (text, attachments = []) => {
-      if (sendLockRef.current || switchingRef.current) throw new Error('A submission or session switch is already in progress');
+      if (unverifiedOwnerRef.current || sendLockRef.current || switchingRef.current || reasoningLockRef.current) throw new Error('A submission or session switch is already in progress');
       const parsed = parseChatInput(text, commandCatalog);
       if (parsed.kind === 'message' && !parsed.text && !attachments.length) return;
       sendLockRef.current = true;
       const pgen = profileGenRef.current;
+      const submissionOwner = attachmentOwnerRef.current;
       const draftRevision = draftRevisionRef.current;
       const originDraftKey = stateRef.current.storedSessionId || 'new';
       const submittedDraft = String(text || '');
+      const originStamp = draftMemoryRef.current.capture(profile, originDraftKey);
+      let destinationStamp = null;
+      const consumeOrigin = () => {
+        const consumedOrigin = originStamp.value === submittedDraft && draftMemoryRef.current.consume(originStamp);
+        const consumedDestination = destinationStamp && draftMemoryRef.current.consume(destinationStamp);
+        const view = stateRef.current;
+        if (busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile &&
+            ((consumedOrigin && view.storedSessionId === originStamp.key) ||
+             (consumedDestination && view.storedSessionId === destinationStamp.key))) setDraft('');
+        return consumedOrigin || consumedDestination;
+      };
       let gen = sessionGenRef.current;
-      const current = () => pgen === profileGenRef.current && gen === sessionGenRef.current;
+      const current = () => submissionIsCurrent({ profileGeneration: pgen, sessionGeneration: gen, attachmentOwner: submissionOwner, profileRef: profileGenRef, sessionRef: sessionGenRef, attachmentRef: attachmentOwnerRef });
       function clearSubmittedDraft(destinationKey) {
-        if (!current() || draftRevision !== draftRevisionRef.current) return;
-        consumeOriginDraft({
-          key: originDraftKey, snapshot: submittedDraft, revision: draftRevision,
-          currentRevision: draftRevisionRef.current, current: true, load: loadDraft, save: saveDraft,
-        });
-        saveDraft(destinationKey || 'new', '');
+        const consumed = consumeOrigin();
+        if (!consumed || !current() || draftRevision !== draftRevisionRef.current) return;
         setDraft('');
       }
       try {
@@ -715,7 +889,7 @@ export function useHermesChat() {
           if (!current()) return;
           setCommandNotice(notice);
           if (draftRevision === draftRevisionRef.current) {
-            saveDraft(stateRef.current.storedSessionId || 'new', '');
+            writeViewDraft(stateRef.current.storedSessionId || 'new', '');
             setDraft('');
           }
           return;
@@ -725,7 +899,7 @@ export function useHermesChat() {
         let liveSessionId = stateRef.current.liveSessionId;
         let storedSessionId = stateRef.current.storedSessionId;
         if (!liveSessionId) {
-          const creation = createSession();
+          const creation = createSession({ preserveAttachmentOwner: true });
           gen = sessionGenRef.current;
           const created = await creation;
           if (!created || pgen !== profileGenRef.current || created.generation !== sessionGenRef.current) throw new Error('Session changed; message not sent.');
@@ -733,6 +907,13 @@ export function useHermesChat() {
           if (created.modelSwitchBlocked) throw new Error(created.modelSwitchBlocked);
           liveSessionId = created.session_id;
           storedSessionId = created.stored_session_id || created.session_id;
+          const latestOrigin = draftMemoryRef.current.capture(profile, originDraftKey);
+          const destination = draftMemoryRef.current.capture(profile, storedSessionId);
+          if (originStamp.value === submittedDraft && latestOrigin.revision === originStamp.revision &&
+              latestOrigin.value === originStamp.value && !destination.value) {
+            draftMemoryRef.current.write(profile, storedSessionId, submittedDraft);
+            destinationStamp = draftMemoryRef.current.capture(profile, storedSessionId);
+          }
         }
         await settleModelSwitchRef.current?.();
         if (!current()) throw new Error('Session changed; message not sent.');
@@ -749,44 +930,95 @@ export function useHermesChat() {
           }
           promptText = result.prompt;
         }
-        const images = attachments.filter((file) => String(file.type || '').startsWith('image/'));
-        const { extractedBlocks, attachmentErrors } = await prepareAttachments(attachments, {
-          attachImage: (image) => {
+        const turnBound = attachments.some(isPastedImage);
+        const images = attachments.filter(file => String(file.type || '').startsWith('image/'));
+        const { extractedBlocks, imagePayloads = [], attachmentErrors } = await prepareAttachments(attachments, {
+          turnBound,
+          attachImage: image => {
             if (!current()) throw new Error('Session changed');
             return runtime.prompt.attachImage(liveSessionId, image);
           },
         });
         if (!current()) throw new Error('Session changed; message not sent.');
         if (attachmentErrors.length) throw new Error(`Could not read attachments: ${attachmentErrors.join('; ')}`);
+        const evidence = { runtime, sessionId: liveSessionId, current, observed: false,
+          previousToolIds: new Set(stateRef.current.tools.map((tool) => tool.tool_id)) };
+        submissionEvidenceRef.current = evidence;
+        let rebindWait = Promise.resolve();
+        const rebind = (generation, id) => {
+          if (pgen !== profileGenRef.current || submissionOwner !== attachmentOwnerRef.current ||
+              ![liveSessionId, storedSessionId].includes(id)) return;
+          gen = generation;
+          let release;
+          rebindWait = new Promise(resolve => { release = resolve; });
+          return (valid, reboundLiveId) => {
+            if (gen === generation) {
+              if (!valid) gen = -1;
+              else evidence.sessionId = reboundLiveId;
+            }
+            release();
+          };
+        };
+        const waitForRebind = async () => {
+          let pending;
+          do { pending = rebindWait; await pending; } while (pending !== rebindWait);
+        };
+        pendingRebindRef.current = rebind;
         await submitTurn({
+          imageSubmission: turnBound,
+          hasEvidence: () => evidence.observed,
           dispatch: (action) => { if (current()) dispatch(action); },
           id: `user-${Date.now()}-${Math.random().toString(36).slice(2)}`,
           text: parsed.kind === 'extension' ? submittedDraft : parsed.text,
           attachments: attachments.map(({ name, type, size }) => ({ name, type, size })),
           submit: async () => {
             const input = promptText + extractedBlocks.join('') || (images.length ? '(attached image)' : '(attached file)');
-            const receipt = await runtime.prompt.submit(liveSessionId, input);
-            if (receipt?.status === 'rejected') throw new Error('Hermes rejected this turn.');
+            if (!current() || submissionOwner !== attachmentOwnerRef.current) throw new Error('Session changed; message not sent.');
+            let receipt;
+            try {
+              receipt = turnBound
+                ? await runtime.prompt.submitImages(liveSessionId, input, imagePayloads)
+                : await runtime.prompt.submit(liveSessionId, input);
+            } finally { await waitForRebind(); }
+            if (receipt?.status === 'rejected') { const error = new Error('Hermes rejected this turn.'); error.definiteRejection = true; throw error; }
           },
         });
-        if (!current()) return;
-        clearSubmittedDraft(storedSessionId);
-        await refreshSessions();
+        if (!current()) { consumeOrigin(); return; }
+        // Once acknowledged, local housekeeping must never look like a failed
+        // submission to the composer, which would restage the attachments.
+        await finishAcknowledgedTurn({
+          clearDraft: () => clearSubmittedDraft(storedSessionId),
+          refreshSessions,
+        });
       } catch (error) {
-        if (!current()) throw supersededSubmissionError();
+        if (!current()) {
+          if (error?.code === 'HERMES_SUBMISSION_UNKNOWN') consumeOrigin();
+          if (submissionOwner !== attachmentOwnerRef.current) throw supersededSubmissionError();
+          throw error;
+        }
         if (current()) {
+          if (error?.code === 'HERMES_SUBMISSION_UNKNOWN') {
+            clearSubmittedDraft(stateRef.current.storedSessionId);
+            setCommandNotice(error.message);
+            throw error;
+          }
           setCommandNotice(error?.message || 'Submission failed.');
+          const destination = stateRef.current.storedSessionId || 'new';
+          if (destination !== originDraftKey && originStamp.value === submittedDraft)
+            draftMemoryRef.current.consume(originStamp);
           if (draftRevision === draftRevisionRef.current) {
-            setDraft(String(text || ''));
-            saveDraft(stateRef.current.storedSessionId || 'new', String(text || ''));
+            writeViewDraft(destination, submittedDraft);
+            setDraft(submittedDraft);
           }
         }
         throw error;
       } finally {
+        submissionEvidenceRef.current = null;
+        pendingRebindRef.current = null;
         sendLockRef.current = false;
       }
     },
-    [commandCatalog, createSession, ensureConnected, refreshSessions, runtime, renameSessionInList],
+    [commandCatalog, createSession, ensureConnected, refreshSessions, runtime, profile, renameSessionInList],
   );
 
   const stop = useCallback(async () => {
@@ -804,7 +1036,7 @@ export function useHermesChat() {
       if (!trimmed) throw new Error('Voice request is empty');
       // Same switch guard as sendMessage: never delegate into the session
       // being left.
-      if (switchingRef.current || (options.requireCanonical && sendLockRef.current)) {
+      if (unverifiedOwnerRef.current || switchingRef.current || reasoningLockRef.current || (options.requireCanonical && sendLockRef.current)) {
         throw new Error('A submission or session switch is already in progress');
       }
       if (options.requireCanonical) sendLockRef.current = true;
@@ -877,7 +1109,7 @@ export function useHermesChat() {
             surface: 'voice-live',
             voice_context: String(voiceContext || '').slice(0, 6000),
           });
-          if (receipt?.status === 'rejected') throw new Error('Hermes rejected this turn.');
+          if (receipt?.status === 'rejected') { const error = new Error('Hermes rejected this turn.'); error.definiteRejection = true; throw error; }
         } catch (error) {
           dispatch({ type: 'user.refused', payload: { id: messageId } });
           throw error;
@@ -1048,7 +1280,11 @@ export function useHermesChat() {
 
   const renameSession = useCallback(
     async (sessionId, title) => {
+      if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
+      const pgen = profileGenRef.current;
+      const gen = sessionGenRef.current;
       await renameSessionInList(sessionId, title);
+      if (pgen !== profileGenRef.current || gen !== sessionGenRef.current || busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
       if (
         stateRef.current.storedSessionId === sessionId ||
         stateRef.current.liveSessionId === sessionId
@@ -1064,57 +1300,94 @@ export function useHermesChat() {
         });
       }
     },
-    [renameSessionInList],
+    [renameSessionInList, runtime, profile],
   );
 
   const removeSession = useCallback(
     async (sessionId) => {
+      if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
       await removeSessionFromList(sessionId);
+      draftMemoryRef.current.write(profile, sessionId, '');
+      if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
       if (
         stateRef.current.storedSessionId === sessionId ||
         stateRef.current.liveSessionId === sessionId
       ) {
+        invalidateAttachmentOwner();
+        hydrationRef.current = null;
+        sessionGenRef.current += 1;
+        switchingRef.current = false;
+        dispatchReadiness({ type: 'reset' });
         dispatch({ type: 'reset.session' });
-        setDraft(loadDraft('new'));
+        setDraft(readViewDraft('new'));
       }
     },
-    [removeSessionFromList],
+    [removeSessionFromList, invalidateAttachmentOwner, runtime, profile],
   );
 
   const updateDraft = useCallback((value) => {
-    if (switchingRef.current) return;
+    if (switchingRef.current || unverifiedOwnerRef.current) return;
     draftRevisionRef.current += 1;
     setDraft(value);
-    saveDraft(stateRef.current.storedSessionId || 'new', value);
+    writeViewDraft(stateRef.current.storedSessionId || 'new', value);
   }, []);
 
   // A busy acknowledgement belongs to the captured view, not to the turn that
   // happened to be running when it was submitted. A later edit is separate.
   const submitBusyMessage = useCallback((action, text, context) => {
+    if (unverifiedOwnerRef.current) return Promise.resolve({ kind: 'blocked' });
     const currentState = stateRef.current;
-    const liveId = currentState.liveSessionId;
+    let liveId = currentState.liveSessionId;
     const storedId = currentState.storedSessionId;
     const originDraftKey = storedId || 'new';
     const originDraft = draft;
+    const originStamp = draftMemoryRef.current.capture(profile, originDraftKey);
     const draftRevision = draftRevisionRef.current;
     const profileGen = profileGenRef.current;
-    const sessionGen = sessionGenRef.current;
+    let sessionGen = sessionGenRef.current;
     const stamp = { runtime, profile, profileGen, sessionGen, liveId };
     const owned = () => profileGenRef.current === profileGen &&
       sessionGenRef.current === sessionGen && busyViewRef.current.runtime === runtime &&
       busyViewRef.current.profile === profile && !switchingRef.current &&
       stateRef.current.liveSessionId === liveId;
+    const consume = () => {
+      if (text !== originDraft) return;
+      const consumed = originStamp.value === originDraft && draftMemoryRef.current.consume(
+        originStamp);
+      if (consumed && busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile &&
+          stateRef.current.storedSessionId === originStamp.key) setDraft('');
+    };
+    let rebindWait = Promise.resolve();
+    const rebind = (generation, id) => {
+      if (profileGenRef.current !== profileGen || ![liveId, storedId].includes(id)) return;
+      sessionGen = generation;
+      stamp.sessionGen = generation;
+      const scope = busyCanonicalScopeRef.current;
+      if (scope && scope.runtime === runtime && scope.profileGen === profileGen && scope.liveId === liveId)
+        scope.sessionGen = generation;
+      let release;
+      rebindWait = new Promise(resolve => { release = resolve; });
+      return (valid, reboundLiveId) => {
+        if (sessionGen !== generation) { release(); return; }
+        if (!valid) sessionGen = -1;
+        else {
+          liveId = reboundLiveId;
+          stamp.liveId = reboundLiveId;
+          if (scope && scope.runtime === runtime && scope.profileGen === profileGen) scope.liveId = reboundLiveId;
+        }
+        release();
+      };
+    };
+    const waitForRebind = async () => {
+      let pending;
+      do { pending = rebindWait; await pending; } while (pending !== rebindWait);
+    };
+    pendingRebindRef.current = rebind;
     return runBusyInput({ action, state: currentState, context, text,
       switching: switchingRef.current, modelSwitching: modelsApiRef.current?.switching !== false,
       runtime, profile, profileGen, sessionGen, draftRevision, originDraft, storedId,
       lock: sendLockRef, scope: busyCanonicalScopeRef, owned,
-      consume: () => {
-        if (text !== originDraft) return;
-        const consumed = consumeOriginDraft({ key: originDraftKey, snapshot: originDraft,
-          revision: draftRevision, currentRevision: draftRevisionRef.current,
-          current: owned(), load: loadDraftStrict, save: clearDraftStrict });
-        if (consumed) setDraft('');
-      },
+      consume, consumeDetached: consume, waitForRebind,
       notice: setCommandNotice,
       setSubmitting: (active) => {
         if (active) setBusyPending(stamp);
@@ -1122,6 +1395,7 @@ export function useHermesChat() {
       },
     }).finally(() => {
       if (owned() && canonicalAliveRef.current) setCanonicalRefreshSignal((value) => value + 1);
+      if (pendingRebindRef.current === rebind) pendingRebindRef.current = null;
     });
   }, [draft, profile, runtime, setBusyPending, setCanonicalRefreshSignal]);
   const queueMessage = useCallback((text, context) => submitBusyMessage('queue', text, context), [submitBusyMessage]);
@@ -1139,15 +1413,23 @@ export function useHermesChat() {
       const next = name || '';
       if (next === profileName) return;
       profileGenRef.current += 1;
+      unverifiedOwnerRef.current = false;
+      setUnverifiedOwner(false);
+      liveAliasesRef.current = {};
+      invalidateAttachmentOwner();
+      hydrationRef.current = null;
       sessionTransitions.resetForProfile();
       setCommandNotice('');
       dispatch({ type: 'reset.session', payload: { profile: next } });
       setPendingModel(null);
-      setDraft(loadDraft('new'));
+      draftReasoningRef.current = '';
+      setDraftReasoning('');
+      setReasoningError(null);
+      setDraft(draftMemoryRef.current.read(next, 'new'));
       setProfileName(next);
       savePanelState({ ...loadPanelState(), hermesProfile: next });
     },
-    [profileName, sessionTransitions, setPendingModel, setProfileName],
+    [profileName, sessionTransitions, setPendingModel, setProfileName, invalidateAttachmentOwner, setDraftReasoning, setReasoningError, setUnverifiedOwner],
   );
 
   const profilesApi = useHermesProfiles({
@@ -1174,17 +1456,42 @@ export function useHermesChat() {
 
   modelsApiRef.current = modelsApi;
 
-  useEffect(() => {
-    defaultModelRef.current = modelsApi.defaultModel;
-  }, [modelsApi.defaultModel]);
+  const setReasoning = useCallback(async (level) => {
+    if (!['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(level)) return;
+    const currentState = stateRef.current;
+    if (reasoningLockRef.current || sendLockRef.current || switchingRef.current ||
+        currentState.running || currentState.connectionState !== 'open' || modelsApiRef.current?.switching || modelsApiRef.current?.queued) return;
+    if (!currentState.liveSessionId && !currentState.storedSessionId) {
+      draftReasoningRef.current = level;
+      setDraftReasoning(level);
+      setReasoningError(null);
+      return;
+    }
+    if (!level || !currentState.liveSessionId || currentState.reasoningEffort === null) return;
+    const sessionId = currentState.liveSessionId;
+    const pgen = profileGenRef.current;
+    const gen = sessionGenRef.current;
+    const owned = () => pgen === profileGenRef.current && gen === sessionGenRef.current &&
+      stateRef.current.liveSessionId === sessionId && runtime.connectionState === 'open';
+    reasoningLockRef.current = true;
+    const operation = { pgen, gen };
+    setReasoningOperation(operation);
+    setReasoningError(null);
+    try {
+      await runtime.config.setReasoning(sessionId, level);
+      if (owned()) dispatch({ type: 'reasoning.applied', payload: { sessionId, level } });
+    } catch (error) {
+      if (owned()) setReasoningError({ pgen, gen, message: error?.message || 'Reasoning change failed.' });
+    } finally {
+      reasoningLockRef.current = false;
+      setReasoningOperation(previous => previous === operation ? null : previous);
+    }
+  }, [runtime, setDraftReasoning, setReasoningError, setReasoningOperation]);
+
 
   useEffect(() => {
     settleModelSwitchRef.current = modelsApi.settlePendingSwitch;
   }, [modelsApi.settlePendingSwitch]);
-
-  useEffect(() => {
-    modelsLoadingRef.current = modelsApi.loading;
-  }, [modelsApi.loading]);
 
   // Derive eligibility from this render, not the effect-synchronized refs.
   const canonicalEligible = useMemo(() => {
@@ -1223,6 +1530,10 @@ export function useHermesChat() {
   return {
     state,
     nativeActivity,
+    attachmentOwner,
+    unverifiedOwner,
+    attachmentIsCurrent: (owner) => owner === attachmentOwnerRef.current && !switchingRef.current && !unverifiedOwnerRef.current,
+    attachmentStillOwned: (owner) => owner === attachmentOwnerRef.current,
     sessionSwitching: switchOwner !== null,
     commandNotice,
     commandCatalog,
@@ -1265,9 +1576,12 @@ export function useHermesChat() {
     respondToModelSwitch: modelsApi.respondToSwitch,
     modelNotice: modelsApi.notice,
     modelQueued: modelsApi.queued,
-    defaultModel: modelsApi.defaultModel,
     modelsLoading: modelsApi.loading,
     modelSwitching: modelsApi.switching,
     switchModel: modelsApi.switchModel,
+    draftReasoning,
+    setReasoning,
+    reasoningChanging: Boolean(reasoningOperation && reasoningOperation.pgen === profileGenRef.current && reasoningOperation.gen === sessionGenRef.current),
+    reasoningError: reasoningError && reasoningError.pgen === profileGenRef.current && reasoningError.gen === sessionGenRef.current ? reasoningError.message : '',
   };
 }

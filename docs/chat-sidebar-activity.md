@@ -33,3 +33,9 @@ The first combined test failed an immediate selected-background assertion agains
 Safe evidence is under `/home/user/dev/workdash-sidebar-release/`: `build-result.json`, `deployment-result.json`, `journey-result.json`, `journey-serviceworker-blocked-result.json`, `backend-activation-result.json`, and `LIVE-STATUS-RESULT.md`, which indexes the positive, follow-up, process-correlation and setup receipts. Do not commit raw receipts, screenshots or private fixtures, or print private activation journals.
 
 Public Cloudflare SSO, mobile, delegated/subagent lights, remote/compute runtime families, approval/input/error/interruption lights, full repository suites/lint and all-work-success certification were not verified. No database, configuration or certification changes were made; incomplete coverage remains uncertain. Underlying record deletion requires a separate, scoped decision and is not part of this repair.
+
+## Shared chat grouping and current activity
+
+The session list groups unique rows into pinned, active, today, yesterday, previous seven days and older, while retaining server order within each group and server ranking for search results. Active grouping uses current scoped status or fresh roster evidence, not cached session activity flags. Search and list responses are generation-scoped so older requests cannot replace a newer query or profile. The composer activity display uses only owned current-turn tool metadata and open child activity, excludes arguments and output, and hides uncertain or disconnected state. The existing task-status inventory and its coverage limits remain unchanged.
+
+During a session transition the composer is hidden until the resolved stored identity is known. A changed or unverified identity detaches staged files, while the previous text draft remains available when its session is reopened.
