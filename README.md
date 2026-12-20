@@ -102,6 +102,24 @@ a path prefix, set `HERMES_BASE_PATH` (default `/hermes`) and proxy that path
 to the gateway. The chat page talks to the gateway over WebSocket
 (JSON-RPC) plus a REST bootstrap.
 
+#### Standard Chat screenshots and recovery
+
+In **Chat → Hermes**, pasted PNG, JPEG, and WebP screenshots are staged with
+the draft. Screenshot turns require gateway support for `prompt.submit_images`
+and a `streaming` acknowledgement; synthetic tests do not establish support on
+a particular gateway. The turn-bound path permits up to 10 MiB of image bytes
+per turn. Unsupported gateways or definite pre-turn rejections leave the draft
+and attachments editable. An ambiguous acknowledgement or failure after turn
+activity leaves the outcome unknown: inspect the conversation before retrying to
+avoid duplicate sends. There is no automatic retry or fallback image delivery.
+
+On reconnect, pending sends remain owned by the same logical session until its
+binding is confirmed. If the session identity cannot be verified, reopen the
+session or start a new chat; detached attachments are held only in memory and
+must be reattached. See the [custom chat protocol](docs/custom-chat-protocol.md#screenshot-turns-and-session-preferences)
+for compatibility, ownership, and recovery details. These are Standard Chat
+requirements, separate from Native Chat below.
+
 #### Native Chat compatibility floor
 
 Native Chat does not work against an arbitrary Hermes install. The tested
@@ -242,6 +260,10 @@ pnpm build
 Node 22+, pnpm 10. Set the env vars from `.env.example` first (at minimum
 `DATABASE_URL`, `VAULT_PATH`, `MEETING_S3_ENDPOINT`, `MEETING_S3_PUBLIC_BASE`,
 `QWEN_FILETRANS_BASE_URL`).
+
+CI uses Node from `.nvmrc` (22) and the pnpm version pinned by the
+`packageManager` field in `package.json` (currently 10.33.0); it installs with
+the frozen lockfile before lint, test, and build.
 
 ## Layout
 
