@@ -2,7 +2,7 @@ import React, { useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useHermesChat } from '../../hooks/useHermesChat';
 import ChatWorkspace from '../../components/hermes/ChatWorkspace';
-import { calls, control } from './adapters';
+import { calls, control, protocol } from './adapters';
 
 function Fixture() {
   const chat = useHermesChat();
@@ -14,7 +14,7 @@ function Fixture() {
   return <ChatWorkspace chat={chat} isOnline />;
 }
 window.fixture = {
-  calls, control, renderCount: 0, violations: [], inspect: false,
+  calls, control, protocol, renderCount: 0, violations: [], inspect: false,
   observe() {
     if (!this.inspect || (this.chat?.state.storedSessionId !== 'B' && !this.chat?.unverifiedOwner)) return;
     const input = document.querySelector('[aria-label="Message Hermes"]');

@@ -120,7 +120,8 @@ export default function SessionSidebar({
           Go
         </Button>
       </div>
-      <ScrollArea className="flex-1">
+      <ScrollArea className="relative flex-1">
+        {loading ? <div role="status" className="pointer-events-none sticky top-0 z-10 h-0 text-right text-xs text-[var(--text-muted)]"><span className="bg-[var(--surface-container-low)] px-2">Loading sessions…</span></div> : null}
         {taskStatus && taskStatus.status !== 'fresh' && !trackedSessionIds.length ? <div className="p-3 text-xs text-[var(--text-muted)]">Task status: {taskStatus.status} · incomplete coverage</div> : null}
         {trackedSessionIds.length ? (
           <details className="border-b border-[var(--border)] text-xs text-[var(--text-muted)]">
@@ -140,11 +141,6 @@ export default function SessionSidebar({
           </details>
         ) : null}
         <ul className="space-y-1 p-2">
-          {loading ? (
-            <li className="px-3 py-2 text-xs text-[var(--text-muted)]">
-              Loading sessions…
-            </li>
-          ) : null}
           {error ? (
             <li className="px-3 py-2 text-xs text-[var(--error)]">{error}</li>
           ) : null}
@@ -168,7 +164,7 @@ export default function SessionSidebar({
                   <button
                     type="button"
                     className="min-w-0 flex-1 text-left"
-                    onClick={() => onSelect?.(id)}
+                    onClick={() => { Promise.resolve().then(() => onSelect?.(id)).catch(() => {}); }}
                   >
                     <div className="flex min-w-0 items-start gap-2">
                       <span className="mt-1.5 shrink-0"><StatusIndicator compact status={mergeNativeActivity(active ? currentStatus : null, nativeActivityStatus(nativeActivity?.[id] || (active && nativeActivity?.[activeLiveId])))} /></span>

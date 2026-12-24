@@ -21,6 +21,7 @@ export function useHermesConnection({
   getSnapshot,
   resumeSessionRef,
   onConnected,
+  onInitialConnecting,
 }) {
   const [bootstrapError, setBootstrapError] = useState(null);
 
@@ -39,6 +40,11 @@ export function useHermesConnection({
   const onConnectedRef = useRef(null);
   const lifecycle = useRef(0);
   const initialized = useRef(false);
+  const initialRuntime = useRef(runtime);
+  const initialConnectingSeen = useRef(false);
+  const initialConnectingRef = useRef(onInitialConnecting);
+  initialConnectingRef.current = onInitialConnecting;
+  const recoveryIntentRef = useRef(null);
 
   useEffect(() => {
     onConnectionStateRef.current = onConnectionState;
@@ -64,6 +70,7 @@ export function useHermesConnection({
       return;
     }
     const generation = lifecycle.current;
+    const startingIntent = recoveryIntentRef.current || getSnapshotRef.current?.();
     reconnectInFlightRef.current = true;
     try {
       await ensureConnectedRef.current?.();
@@ -74,7 +81,10 @@ export function useHermesConnection({
         initialized.current = true;
       } else {
         const current = getSnapshotRef.current?.();
-        if (current?.storedSessionId) {
+        if (current?.storedSessionId && !current.manualPending &&
+            (!startingIntent?.manualPending || startingIntent.storedSessionId === current.storedSessionId) &&
+            (startingIntent?.manualGeneration === current.manualGeneration ||
+             (current.rebindRequired && startingIntent?.storedSessionId === current.storedSessionId))) {
           await resumeSessionRef.current?.(current.storedSessionId, {
             afterDisconnect: wasRunningOnDisconnect.current,
             reconnect: true,
@@ -83,6 +93,7 @@ export function useHermesConnection({
       }
       if (generation !== lifecycle.current) return;
       if (runtime.connectionState === 'open') {
+        recoveryIntentRef.current = null;
         wasRunningOnDisconnect.current = false;
         reconnectAttempt.current = 0;
       }
@@ -142,6 +153,7 @@ export function useHermesConnection({
   useEffect(() => {
     lifecycle.current += 1;
     initialized.current = false;
+    recoveryIntentRef.current = null;
     reconnectInFlightRef.current = false;
     reconnectPendingRef.current = false;
     reconnectAttempt.current = 0;
@@ -150,11 +162,17 @@ export function useHermesConnection({
 
     const offState = runtime.onConnectionState((connectionState) => {
       onConnectionStateRef.current?.(connectionState);
+      if (connectionState === 'connecting' && runtime === initialRuntime.current && !initialConnectingSeen.current) {
+        initialConnectingSeen.current = true;
+        initialConnectingRef.current?.();
+      }
       if (connectionState === 'open') {
+        recoveryIntentRef.current = null;
         reconnectAttempt.current = 0;
         setBootstrapError(null);
       }
       if (connectionState === 'closed' || connectionState === 'error') {
+        if (!recoveryIntentRef.current) recoveryIntentRef.current = getSnapshotRef.current?.() || null;
         if (getSnapshotRef.current?.()?.running) {
           wasRunningOnDisconnect.current = true;
         }

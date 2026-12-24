@@ -63,6 +63,7 @@ export default function Composer({
   onStop,
   running,
   disabled,
+  switching,
   offline,
   chatState,
   displayStatus,
@@ -316,6 +317,13 @@ export default function Composer({
     addIncomingFiles(selected);
     event.target.value = '';
   }
+
+  if (switching) return (
+    <div className="flex items-end gap-2 border-t border-[var(--border)] p-3">
+      <textarea aria-label="Message Hermes" disabled value="" readOnly className="min-w-0 flex-1 resize-none" rows={1} />
+      <button type="button" aria-label="Send" disabled>Send</button>
+    </div>
+  );
 
   return (
     <div

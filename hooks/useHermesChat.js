@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import { createHermesRuntime } from '@/lib/agents/hermesRuntime';
-import { chatReducer, createInitialChatState } from '@/lib/hermes/chatReducer';
+import { chatReducer, createInitialChatState, normalizeHistoryMessages, toolsFromNormalizedHistory } from '@/lib/hermes/chatReducer';
 import { sessionReadinessReducer } from '@/lib/hermes/sessionReadiness';
 import { runExtensionCommand } from '@/lib/hermes/extensionCommands';
 import { parseChatInput, selectRunStatus } from '@/lib/hermes/commandStatus';
@@ -21,6 +21,7 @@ import { isPastedImage, prepareAttachments } from '@/lib/hermes/attachments';
 import { flushCompletedTranscript, reconcileTranscript } from '@/lib/hermes/transcriptSync';
 import { canonicalCommitMatches, canonicalRefreshEligible, createIdleCanonicalRefresh } from '@/lib/hermes/idleCanonicalRefresh';
 import { fetchCanonicalRestSnapshot, findCanonicalVoiceReply, voiceTurnOwnership } from '@/lib/hermes/canonicalRefresh';
+import { fetchPreviewExchange, projectPreviewExchange } from '@/lib/hermes/transcriptPrefetch';
 import { createSessionTransitions } from '@/lib/hermes/sessionTransitions';
 import { resolveResumeTarget } from '@/lib/hermes/resumeTarget';
 import {
@@ -41,6 +42,31 @@ import { useHermesSessions } from './useHermesSessions';
 import { useHermesProfiles } from './useHermesProfiles';
 import { useHermesModels } from './useHermesModels';
 import { useNativeActivity } from './useNativeActivity';
+
+const exactIdentity = value => typeof value === 'string' && value.length > 0 && value === value.trim();
+
+function destinationTitle(row, owner, profile) {
+  if (!row || (row.session_id || row.id) !== owner ||
+      (row.session_id != null && row.session_id !== owner) || (row.id != null && row.id !== owner)) return '';
+  const profiles = ['profile', 'profile_name'].filter(key => Object.hasOwn(row, key)).map(key => row[key]);
+  if (profiles.some(name => !exactIdentity(name) || (profile && name !== profile) || name !== profiles[0])) return '';
+  return exactIdentity(row.title) ? row.title : '';
+}
+
+function resumeOwner(result, target, profile, knownOwner, priorOwner) {
+  const parts = [result, result?.info];
+  const explicit = parts.flatMap(part => part && Object.hasOwn(part, 'stored_session_id') ? [part.stored_session_id] : []);
+  if (explicit.length) {
+    if (!exactIdentity(result?.session_id) || explicit.some(id => !exactIdentity(id) || id !== explicit[0])) return null;
+    return explicit[0];
+  }
+  const profiles = parts.flatMap(part => part ? ['profile', 'profile_name'].filter(key => Object.hasOwn(part, key)).map(key => part[key]) : []);
+  if (!exactIdentity(result?.session_id) || !exactIdentity(result?.session_key) || !exactIdentity(result?.resumed) ||
+      result.session_key !== target || result.resumed !== target ||
+      (knownOwner && knownOwner !== target) || (priorOwner && priorOwner !== target) ||
+      profiles.some(name => !exactIdentity(name) || (profile && name !== profile) || name !== profiles[0])) return null;
+  return target;
+}
 
 /**
  * Facade for the Hermes chat workspace: owns the centralized chat reducer and
@@ -64,6 +90,17 @@ export function useHermesChat() {
   const transportGenerationRef = useRef(0);
   const eventSequenceRef = useRef(0);
   const hydrationRef = useRef(null);
+  const [transcriptPreview, setTranscriptPreview] = useState(null);
+  const [selectedSessionId, setSelectedSessionId] = useState(null);
+  const [latestPreview, setLatestPreview] = useState(null);
+  const [readingToken, setReadingToken] = useState(null);
+  const readingTokenRef = useRef(null);
+  const invalidateReading = useCallback(() => { readingTokenRef.current = null; setReadingToken(null); }, []);
+  const rebindRequiredRef = useRef(false);
+  const [rebindRequired, setRebindRequired] = useState(false);
+  const previewRequestRef = useRef(null);
+  const previewScopeRef = useRef(null);
+  const previewMemoryRef = useRef(new Map());
   const reconnectOriginRef = useRef(null);
   const busyCanonicalScopeRef = useRef(null);
   const canonicalRefreshDriverRef = useRef(null);
@@ -102,6 +139,11 @@ export function useHermesChat() {
     [getRuntime, profileName],
   );
   const profile = runtime.descriptor.profile || '';
+  useEffect(() => () => {
+    previewRequestRef.current?.abort();
+    previewMemoryRef.current.clear();
+    readingTokenRef.current = null;
+  }, [runtime]);
   const liveAliasesRef = useRef({});
   if (state.liveSessionId && state.storedSessionId && state.liveSessionId !== state.storedSessionId) {
     liveAliasesRef.current[state.liveSessionId] = state.storedSessionId;
@@ -127,6 +169,9 @@ export function useHermesChat() {
   // sendLiveTurn refuse to run, and the composer is disabled, so a typed
   // message can never land in the session being left.
   const switchingRef = useRef(false);
+  const manualIntentRef = useRef({ generation: 0, pending: false });
+  const pendingSelectionRef = useRef([]);
+  const [selectionRetry, setSelectionRetry] = useState(null);
   const unverifiedOwnerRef = useRef(false);
   const [unverifiedOwner, setUnverifiedOwner] = useState(false);
   const [draftReasoning, setDraftReasoning] = useState('');
@@ -225,7 +270,17 @@ export function useHermesChat() {
 
   const getActiveSessionIds = useCallback(() => {
     const current = stateRef.current;
-    return [current.liveSessionId, current.storedSessionId];
+    return [current.liveSessionId, current.storedSessionId, ...pendingSelectionRef.current];
+  }, []);
+
+  const canPrefetch = useCallback(() => stateRef.current.connectionState === 'open', []);
+  const rememberPreview = useCallback((id, messages, title, ownerRuntime, ownerProfile) => {
+    if (!ownerProfile || busyViewRef.current.runtime !== ownerRuntime || busyViewRef.current.profile !== ownerProfile) return;
+    const snapshot = projectPreviewExchange(messages);
+    if (!snapshot.length) return;
+    previewMemoryRef.current.delete(id);
+    previewMemoryRef.current.set(id, { messages: snapshot, title, runtime: ownerRuntime, profile: ownerProfile, owner: id, at: Date.now() });
+    if (previewMemoryRef.current.size > 8) previewMemoryRef.current.delete(previewMemoryRef.current.keys().next().value);
   }, []);
 
   const sessionsApi = useHermesSessions({
@@ -233,7 +288,10 @@ export function useHermesChat() {
     cacheStore,
     profile,
     getActiveSessionIds,
+    canPrefetch,
+    onPrefetchSnapshot: rememberPreview,
   });
+  const waitForPrefetchWrite = sessionsApi.waitForPrefetchWrite;
 
   useEffect(() => {
     if (state.connectionState !== 'open') return undefined;
@@ -252,20 +310,37 @@ export function useHermesChat() {
   const handleConnectionState = useCallback((connectionState) => {
     if (busyViewRef.current.runtime !== runtime) return;
     catalogCacheRef.current.invalidate(runtime);
-    if (connectionState === 'open' || connectionState === 'closed' || connectionState === 'error') {
+    if (connectionState === 'closed' || connectionState === 'error') {
+      if (stateRef.current.storedSessionId || (stateRef.current.switching && reconnectOriginRef.current?.storedSessionId)) {
+        rebindRequiredRef.current = true;
+        setRebindRequired(true);
+      }
+      setTranscriptPreview(null);
+      previewRequestRef.current?.abort();
+      setLatestPreview(null);
+      invalidateReading();
+      previewMemoryRef.current.clear();
       transportGenerationRef.current += 1;
-      if (connectionState !== 'open') hydrationRef.current = null;
+      hydrationRef.current = null;
     }
     if (connectionState === 'open') {
       setCatalogRevision((revision) => revision + 1);
       if (busyViewRef.current.runtime === runtime) setCanonicalRefreshSignal((value) => value + 1);
     }
     dispatch({ type: 'connection', payload: connectionState });
-  }, [runtime, setCatalogRevision, setCanonicalRefreshSignal]);
+  }, [runtime, setCatalogRevision, setCanonicalRefreshSignal, invalidateReading]);
 
   const handleGatewayEvent = useCallback(
     (event) => {
       if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
+      const scope = previewScopeRef.current;
+      if (scope && (/^(message|tool|session|subagent|thinking|reasoning|approval|clarify|sudo|secret)\./.test(event?.type || '') || event?.type === 'error')) {
+        if (!event.session_id || event.session_id !== scope.priorLiveId || event.session_id === scope.owner) {
+          scope.invalid = true;
+          setLatestPreview(null);
+          invalidateReading();
+        }
+      }
       // GatewayClient forwards frame.params unchanged; session-mutating events
       // without a top-level session_id cannot be attributed to this binding.
       if (!event?.session_id && (/^(message|tool|session|subagent|thinking|reasoning)\./.test(event?.type || '') || event?.type === 'error')) return;
@@ -273,8 +348,11 @@ export function useHermesChat() {
       if (pendingHydration && !pendingHydration.bound && pendingHydration.runtime === runtime &&
           pendingHydration.profile === profile && pendingHydration.transport === transportGenerationRef.current &&
           pendingHydration.generation === sessionGenRef.current && event?.session_id &&
-          (/^(message|tool|session|subagent|thinking|reasoning)\./.test(event.type || '') || event.type === 'error')) {
-        pendingHydration.lastSequence = ++eventSequenceRef.current;
+          (/^(message|tool|session|subagent|thinking|reasoning|approval|clarify|sudo|secret)\./.test(event.type || '') || event.type === 'error')) {
+        if (event.session_id !== pendingHydration.priorLiveId || event.session_id === pendingHydration.requestedId) {
+          setLatestPreview(null);
+          pendingHydration.previewInvalid = true;
+        }
         pendingHydration.count = Math.min(pendingHydration.count + 1, 129);
         if (pendingHydration.events.length < 128) pendingHydration.events.push(event);
         else if (event.type === 'message.complete' || event.type === 'tool.start' || event.type === 'tool.complete' || event.type === 'error' ||
@@ -294,11 +372,14 @@ export function useHermesChat() {
       if (event?.session_id && !stateRef.current.liveSessionId && !stateRef.current.switchingFromSessionId) return;
       if (event?.session_id && stateRef.current.liveSessionId && event.session_id !== stateRef.current.liveSessionId) return;
       const sequence = ++eventSequenceRef.current;
+      if (!switchingRef.current || pendingSelectionRef.current.includes(event?.session_id)) setLatestPreview(null);
       const hydration = hydrationRef.current;
       if (hydration && hydration.runtime === runtime && hydration.profile === profile &&
           hydration.transport === transportGenerationRef.current && hydration.generation === sessionGenRef.current &&
           event?.session_id && (!hydration.liveId || event.session_id === hydration.liveId) &&
-          /^(message|tool|session|subagent|thinking|reasoning|approval|clarify|sudo|secret)\./.test(event.type || '')) {
+          (/^(message|tool|session|subagent|thinking|reasoning|approval|clarify|sudo|secret)\./.test(event.type || '') || event.type === 'error')) {
+        setTranscriptPreview(null);
+        hydration.previewInvalid = true;
         hydration.lastSequence = sequence;
         hydration.count = Math.min(hydration.count + 1, 129);
       }
@@ -342,13 +423,16 @@ export function useHermesChat() {
         }, 2000);
       }
     },
-    [cacheStore, getCanonicalView, profile, runtime, setCatalogRevision, setCanonicalRefreshSignal],
+    [cacheStore, getCanonicalView, profile, runtime, setCatalogRevision, setCanonicalRefreshSignal, invalidateReading],
   );
 
   const getSessionSnapshot = useCallback(
     () => ({
-      storedSessionId: stateRef.current.storedSessionId,
+      storedSessionId: stateRef.current.storedSessionId || (stateRef.current.switching ? reconnectOriginRef.current?.storedSessionId : null),
       running: stateRef.current.running,
+      manualGeneration: manualIntentRef.current.generation,
+      manualPending: manualIntentRef.current.pending,
+      rebindRequired: rebindRequiredRef.current,
     }),
     [],
   );
@@ -370,6 +454,7 @@ export function useHermesChat() {
     getSnapshot: getSessionSnapshot,
     resumeSessionRef,
     onConnected: handleConnected,
+    onInitialConnecting: sessionsApi.startInitialList,
   });
   const { bootstrapError: connectionBootstrapError, ensureConnected } =
     connection;
@@ -384,6 +469,13 @@ export function useHermesChat() {
   } = sessionsApi;
 
   const createSession = useCallback(async ({ preserveAttachmentOwner = false } = {}) => {
+    const intent = ++manualIntentRef.current.generation;
+    manualIntentRef.current.pending = true;
+    setSelectionRetry(null);
+    invalidateReading();
+    previewRequestRef.current?.abort();
+    setLatestPreview(null);
+    setSelectedSessionId(null);
     hydrationRef.current = null;
     const fromNew = !unverifiedOwnerRef.current && !stateRef.current.storedSessionId && !stateRef.current.switching;
     const transition = sessionTransitions.begin();
@@ -412,6 +504,8 @@ export function useHermesChat() {
       if (!preserveAttachmentOwner) invalidateAttachmentOwner();
       unverifiedOwnerRef.current = false;
       setUnverifiedOwner(false);
+      rebindRequiredRef.current = false;
+      setRebindRequired(false);
       transition.bind({
         liveSessionId: liveId,
         storedSessionId: owner,
@@ -421,6 +515,7 @@ export function useHermesChat() {
         reasoningEffort: result.info?.reasoning_effort,
         reasoningWire: result.info?.reasoning_effort_wire,
       });
+      if (manualIntentRef.current.generation === intent) manualIntentRef.current.pending = false;
       draftReasoningRef.current = '';
       setDraftReasoning('');
       // Some provider/model pairs only resolve in the switch RPC.
@@ -455,10 +550,12 @@ export function useHermesChat() {
       transition.restore(`Could not create session — ${error?.message || error}`, { unsafe: createdOnTransport || unverifiedOwnerRef.current });
       throw error;
     } finally {
+      if (manualIntentRef.current.generation === intent) manualIntentRef.current.pending = false;
       transition.finish();
     }
   }, [
     sessionTransitions,
+    invalidateReading,
     invalidateAttachmentOwner,
     ensureConnected,
     refreshSessions,
@@ -535,7 +632,9 @@ export function useHermesChat() {
       if (params?.session_id !== stateRef.current.liveSessionId) {
         return undefined;
       }
+      setTranscriptPreview(null);
       const hydration = hydrationRef.current;
+      if (hydration?.bound && hydration.liveId === params.session_id) hydration.previewInvalid = true;
       if (hydration?.bound && hydration.liveId === params.session_id && hydration.generation === sessionGenRef.current) {
         hydration.lastSequence = ++eventSequenceRef.current;
       }
@@ -549,11 +648,65 @@ export function useHermesChat() {
 
   const resumeSession = useCallback(
     async (sessionId, { afterDisconnect = false, reconnect = false } = {}) => {
+      const intent = reconnect ? null : ++manualIntentRef.current.generation;
+      if (!reconnect) {
+        manualIntentRef.current.pending = true;
+        setSelectionRetry(null);
+      }
+      pendingSelectionRef.current = [sessionId];
       const view = stateRef.current;
       const prior = reconnect && view.switching && reconnectOriginRef.current
         ? reconnectOriginRef.current : view;
       if (!view.switching) reconnectOriginRef.current = view;
+      setTranscriptPreview(null);
+      setLatestPreview(null);
+      invalidateReading();
+      previewRequestRef.current?.abort();
       const transition = sessionTransitions.begin({ reconnect });
+      setSelectedSessionId(reconnect ? null : sessionId);
+      if (!reconnect) {
+        setDraft('');
+        setDraftReasoning('');
+      }
+      const controller = new AbortController();
+      previewRequestRef.current = controller;
+      const previewScope = { owner: sessionId, priorLiveId: prior.liveSessionId, invalid: false };
+      previewScopeRef.current = previewScope;
+      const previewTransport = transportGenerationRef.current;
+      let previewFinished = false;
+      let previewDenied = false;
+      let freshPreview = null;
+      const token = { runtime, profile, generation: transition.generation, transport: previewTransport, owner: sessionId };
+      const previewCurrent = () => !previewFinished && !controller.signal.aborted && transition.isCurrent() &&
+        busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile &&
+        transportGenerationRef.current === previewTransport && !previewScope.invalid && !hydrationRef.current?.previewInvalid;
+      if (!reconnect && !afterDisconnect && typeof runtime.sessions.getLatestMessages === 'function') {
+        const entry = profile && !unverifiedOwnerRef.current && previewMemoryRef.current.get(sessionId);
+        if (entry && entry.runtime === runtime && Date.now() - entry.at < 15000) {
+          readingTokenRef.current = token;
+          setReadingToken(token);
+          setLatestPreview({ ...entry, generation: transition.generation, transport: previewTransport });
+        }
+        Promise.resolve().then(async () => {
+          const messages = await fetchPreviewExchange({ sessionId, profile, signal: controller.signal,
+            fetchMessages: runtime.sessions.getLatestMessages, isCurrent: previewCurrent });
+          if (!previewCurrent() || !messages.length) return;
+          freshPreview = messages;
+          readingTokenRef.current = token;
+          setReadingToken(token);
+          setLatestPreview({ messages, runtime, profile, owner: sessionId, generation: transition.generation, transport: previewTransport });
+        }).catch(error => {
+          if (!transition.isCurrent() || controller.signal.aborted || transportGenerationRef.current !== previewTransport) return;
+          previewMemoryRef.current.delete(sessionId);
+          setLatestPreview(null);
+          setTranscriptPreview(null);
+          if (/^(401|403):/.test(String(error?.message || ''))) {
+            previewMemoryRef.current.clear();
+            previewDenied = true;
+            invalidateReading();
+          }
+        });
+      }
       const finishRebind = reconnect ? pendingRebindRef.current?.(transition.generation, sessionId) : null;
       let sameBinding = true;
       let reboundLiveId = null;
@@ -566,15 +719,17 @@ export function useHermesChat() {
         (hydrationRef.current === hydration && hydration.transport === transportGenerationRef.current &&
          busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile));
       const openedAt = Date.now();
-      const warm = false;
+      let warm = false;
       let cached = null;
       setPendingModel(null);
       try {
         await ensureConnected();
         if (!isCurrent()) return null;
+        if (previewDenied) throw new Error('Session authorization failed');
         hydration = { runtime, profile, generation: transition.generation,
           transport: transportGenerationRef.current, startSequence: eventSequenceRef.current,
-          lastSequence: eventSequenceRef.current, count: 0, liveId: null, owner: null, bound: false, events: [] };
+          lastSequence: eventSequenceRef.current, count: 0, liveId: null, owner: null, bound: false, events: [],
+          priorLiveId: prior.liveSessionId, requestedId: sessionId };
         hydrationRef.current = hydration;
 
         // Resolve to the live session tip (compression continuations branch the
@@ -587,21 +742,23 @@ export function useHermesChat() {
           getSession: runtime.sessions.get,
         });
         if (!isCurrent()) return null;
+        if (previewDenied) throw new Error('Session authorization failed');
+        pendingSelectionRef.current = [sessionId, targetId];
+        if (targetId !== sessionId) { controller.abort(); setLatestPreview(null); setSelectedSessionId(null); invalidateReading(); }
 
         // Bind the live session via WS. The RPC history projection lacks DB ids,
         // so we ignore result.messages here and fetch authoritative REST rows.
         resumeIssued = true;
         const result = await runtime.sessions.resume(targetId);
         if (!isCurrent()) return null;
+        if (previewDenied) throw new Error('Session authorization failed');
 
         const liveSessionId = result.session_id;
         reboundLiveId = liveSessionId;
-        const topOwner = result.stored_session_id;
-        const nestedOwner = result.info?.stored_session_id;
-        const verified = Boolean(typeof liveSessionId === 'string' && liveSessionId.trim() &&
-          typeof (topOwner || nestedOwner) === 'string' && (topOwner || nestedOwner).trim() &&
-          !(topOwner && nestedOwner && topOwner !== nestedOwner));
-        const storedSessionId = verified ? (topOwner || nestedOwner) : null;
+        const storedSessionId = resumeOwner(result, targetId, profile, liveAliasesRef.current[liveSessionId],
+          prior.liveSessionId === liveSessionId && prior.storedSessionId);
+        const verified = Boolean(storedSessionId);
+        if (storedSessionId !== sessionId) { controller.abort(); setLatestPreview(null); setSelectedSessionId(null); invalidateReading(); }
         hydration.liveId = liveSessionId;
         hydration.owner = storedSessionId;
         sameBinding = Boolean(verified && prior.storedSessionId && prior.storedSessionId === storedSessionId && !unverifiedOwnerRef.current);
@@ -617,12 +774,20 @@ export function useHermesChat() {
         unverifiedOwnerRef.current = !verified;
         setUnverifiedOwner(!verified);
         if (!verified) {
+          setSelectedSessionId(null);
+          invalidateReading();
+          if (!reconnect && manualIntentRef.current.generation === intent) setSelectionRetry(sessionId);
           dispatch({ type: 'reset.session' });
           return null;
         }
-        cached = await readTranscript(cacheStore(), storedSessionId, profile);
-        if (!isCurrent()) return null;
-        const title = result.info?.title || result.title || cached?.title || '';
+        // Both reads belong to the verified owner and can run concurrently.
+        pendingSelectionRef.current = [sessionId, targetId, liveSessionId, storedSessionId];
+        const cacheRead = waitForPrefetchWrite(storedSessionId).then(() => readTranscript(cacheStore(), storedSessionId, profile));
+        const rowRead = Promise.resolve().then(() => runtime.sessions.get(storedSessionId)).catch(() => null);
+        const alternateResume = !Object.hasOwn(result, 'stored_session_id') &&
+          !(result.info && Object.hasOwn(result.info, 'stored_session_id'));
+        let title = result.info?.title || result.title || (alternateResume &&
+          sessionsApi.sessions?.map(row => destinationTitle(row, storedSessionId, profile)).find(Boolean)) || '';
         transition.bind({
           liveSessionId, storedSessionId, title,
           model: result.info?.model,
@@ -631,15 +796,21 @@ export function useHermesChat() {
           reasoningWire: result.info?.reasoning_effort_wire,
           ...(typeof result.running === 'boolean' ? { running: result.running } : {}),
         });
+        if (!reconnect && manualIntentRef.current.generation === intent) manualIntentRef.current.pending = false;
         // Seed known tool identities before folding pre-bind observations. Only
         // the verified binding may claim them; no gateway callbacks run again.
         if (pendingEvidence) dispatch({ type: 'history.loaded', payload: {
           messages: [], pendingEvidence, preserveActivity: true,
         } });
         hydration.bound = true;
+        hydration.previewInvalid = false;
+        rebindRequiredRef.current = false;
+        setRebindRequired(false);
         if (sameBinding || !prior.liveSessionId || prior.liveSessionId !== liveSessionId) {
           for (const event of hydration.events) {
             if (event.session_id !== liveSessionId) continue;
+            hydration.lastSequence = ++eventSequenceRef.current;
+            hydration.previewInvalid = true;
             const submission = submissionEvidenceRef.current;
             if (sameBinding && submission?.runtime === runtime && submission.current() &&
                 isSubmissionEvidence(event, submission)) submission.observed = true;
@@ -649,6 +820,18 @@ export function useHermesChat() {
         hydration.events = [];
         if (sameBinding && submissionEvidenceRef.current?.runtime === runtime)
           submissionEvidenceRef.current.sessionId = liveSessionId;
+
+        cached = await cacheRead;
+        if (!isCurrent()) return null;
+        if (previewDenied) throw new Error('Session authorization failed');
+        title ||= cached?.title || '';
+        if (!reconnect && !afterDisconnect && cached?.messages?.length && hydration.count <= 128 && !hydration.previewInvalid && hydration.lastSequence === hydration.startSequence) {
+          const messages = normalizeHistoryMessages(cached.messages);
+          warm = true;
+          if (!freshPreview) setTranscriptPreview({ runtime, profile, generation: transition.generation,
+            transport: hydration.transport, owner: storedSessionId, messages,
+            tools: toolsFromNormalizedHistory(messages), title: title || cached.title || '' });
+        }
 
         // One-shot usage snapshot: the ~1/s ticker only runs mid-turn, so a
         // resumed session would otherwise show nothing until the next prompt.
@@ -665,20 +848,23 @@ export function useHermesChat() {
 
         // Fetch cheap metadata, then use the integer message id cursor to decide
         // whether we can skip transfer, append a tail, or need a full replace.
-        let sessionRow;
-        try {
-          sessionRow = await runtime.sessions.get(storedSessionId);
-        } catch {
-          sessionRow = null;
-        }
+        const sessionRow = await rowRead;
         if (!isCurrent()) return null;
+        if (previewDenied) throw new Error('Session authorization failed');
+        if (alternateResume) title ||= destinationTitle(sessionRow, storedSessionId, profile);
         // Cold stats: the REST row carries lifetime token/cost/count columns
         // the live usage ticker never reports (resumed + ended sessions).
         dispatch({ type: 'stats.cold', payload: sessionRow });
 
         const identity = {};
+        const previewDiffers = () => {
+          if (!freshPreview || !cached) return false;
+          const answer = freshPreview.at(-1);
+          const old = projectPreviewExchange(cached.messages || []).at(-1);
+          return !old || answer.id !== old.id || answer.content !== old.content;
+        };
         let reconciliation = await reconcileTranscript({
-          cached,
+          cached: previewDiffers() ? null : cached,
           sessionRow,
           storedSessionId,
           profile,
@@ -688,6 +874,13 @@ export function useHermesChat() {
           identity,
         });
         if (!isCurrent()) return null;
+        if (previewDenied) throw new Error('Session authorization failed');
+        if (reconciliation.mode === 'skip' && previewDiffers()) {
+          reconciliation = await reconcileTranscript({ cached: null, sessionRow: null, storedSessionId,
+            profile, rpcMessages: result.messages, isCurrent, fetchMessages: runtime.sessions.getMessages, identity });
+          if (!isCurrent()) return null;
+          if (previewDenied) throw new Error('Session authorization failed');
+        }
         // The reducer is the bounded live projection; no events are replayed.
         // A burst makes the snapshot boundary uncertain, so attempt exactly one
         // fresh full REST read and keep the observed projection either way.
@@ -700,7 +893,12 @@ export function useHermesChat() {
             });
           } catch (error) { if (error?.code === 'HERMES_TRANSCRIPT_IDENTITY') throw error; /* Keep the first result and surface uncertainty. */ }
           if (!isCurrent()) return null;
+          if (previewDenied) throw new Error('Session authorization failed');
         }
+        setTranscriptPreview(null);
+        previewFinished = true;
+        controller.abort();
+        setLatestPreview(null);
         if (reconciliation.status === 'rpc-fallback') {
           dispatch({
             type: 'history.loaded',
@@ -710,7 +908,7 @@ export function useHermesChat() {
               provisional: true,
               preserveActivity: true,
               pendingEvidence,
-              preserveCurrentEvidence: hydration.lastSequence > hydration.startSequence,
+              preserveCurrentEvidence: overflow || hydration.lastSequence > hydration.startSequence,
               hydrationUncertain: overflow || Boolean(pendingEvidence?.hydrationUncertain),
             },
           });
@@ -721,6 +919,15 @@ export function useHermesChat() {
 
         const { messages, cursor, mode: syncMode } = reconciliation;
 
+        if (profile && identity.servingProfile === profile && hydration.lastSequence === hydration.startSequence && !hydration.previewInvalid) {
+          const snapshot = projectPreviewExchange(messages);
+          if (snapshot.length) {
+            previewMemoryRef.current.delete(storedSessionId);
+            previewMemoryRef.current.set(storedSessionId, { messages: snapshot, runtime, profile, owner: storedSessionId, at: Date.now() });
+            if (previewMemoryRef.current.size > 8) previewMemoryRef.current.delete(previewMemoryRef.current.keys().next().value);
+          }
+        }
+
         dispatch({
           type: 'history.loaded',
           payload: {
@@ -729,7 +936,7 @@ export function useHermesChat() {
             storedSessionId,
             preserveActivity: true,
             pendingEvidence,
-            preserveCurrentEvidence: hydration.lastSequence > hydration.startSequence,
+            preserveCurrentEvidence: overflow || hydration.lastSequence > hydration.startSequence,
             hydrationUncertain: overflow || Boolean(pendingEvidence?.hydrationUncertain),
           },
         });
@@ -751,6 +958,7 @@ export function useHermesChat() {
           { profile },
         );
         if (!isCurrent()) return null;
+        if (previewDenied) throw new Error('Session authorization failed');
         markSync(cacheStore(), 'agent-open', {
           warm,
           openMs: warm ? undefined : Date.now() - openedAt,
@@ -764,34 +972,60 @@ export function useHermesChat() {
 
         setDraft(readViewDraft(storedSessionId));
         // The view and draft are already bound; sidebar refresh is nonfatal.
-        try { await refreshSessions(); } catch { /* sidebar can refresh later */ }
+        Promise.resolve().then(() => {
+          if (transitionCurrent() && hydration.transport === transportGenerationRef.current &&
+              busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile) return refreshSessions();
+        }).catch(() => {});
         return result;
       } catch (error) {
         if (!transitionCurrent()) return null;
+        if (!reconnect && manualIntentRef.current.generation === intent) setSelectionRetry(sessionId);
+        setSelectedSessionId(null);
+        invalidateReading();
+        setTranscriptPreview(null);
         transition.restore(`Could not open session — ${error?.message || error}`, {
           unsafe: resumeIssued || unverifiedOwnerRef.current,
         });
         restored = true;
         throw error;
       } finally {
+        if (!reconnect && manualIntentRef.current.generation === intent) manualIntentRef.current.pending = false;
+        if (transitionCurrent()) pendingSelectionRef.current = [];
+        previewFinished = true;
+        controller.abort();
+        if (previewRequestRef.current === controller) previewRequestRef.current = null;
+        if (previewScopeRef.current === previewScope) previewScopeRef.current = null;
+        setLatestPreview(current => current?.generation === transition.generation ? null : current);
         const current = isCurrent();
         if (!restored && transitionCurrent() && hydration && !hydration.bound && !current) {
+          setSelectedSessionId(null);
+          if (!reconnect && manualIntentRef.current.generation === intent) setSelectionRetry(sessionId);
+          invalidateReading();
           transition.restore('Connection changed while opening the session. Retry to reconnect.', { unsafe: resumeIssued || unverifiedOwnerRef.current });
         }
         if (hydrationRef.current === hydration) hydrationRef.current = null;
         transition.finish();
         finishRebind?.(sameBinding && current, reboundLiveId);
+        if (restored && !resumeIssued && rebindRequiredRef.current && prior.storedSessionId &&
+            runtime.connectionState === 'open' && transitionCurrent()) {
+          Promise.resolve().then(() => {
+            if (transitionCurrent() && rebindRequiredRef.current) return resumeSessionRef.current?.(prior.storedSessionId, { reconnect: true });
+          }).catch(() => {});
+        }
       }
     },
     [
       cacheStore,
       sessionTransitions,
+      invalidateReading,
       invalidateAttachmentOwner,
       dispatchPendingPrompts,
       ensureConnected,
       profile,
       refreshSessions,
       runtime,
+      sessionsApi.sessions,
+      waitForPrefetchWrite,
       setPendingModel,
       setDraftReasoning,
     ],
@@ -811,7 +1045,7 @@ export function useHermesChat() {
 
   const sendMessage = useCallback(
     async (text, attachments = []) => {
-      if (unverifiedOwnerRef.current || sendLockRef.current || switchingRef.current || reasoningLockRef.current) throw new Error('A submission or session switch is already in progress');
+      if (unverifiedOwnerRef.current || rebindRequiredRef.current || sendLockRef.current || switchingRef.current || reasoningLockRef.current) throw new Error('A submission or session switch is already in progress');
       const parsed = parseChatInput(text, commandCatalog);
       if (parsed.kind === 'message' && !parsed.text && !attachments.length) return;
       sendLockRef.current = true;
@@ -1036,7 +1270,7 @@ export function useHermesChat() {
       if (!trimmed) throw new Error('Voice request is empty');
       // Same switch guard as sendMessage: never delegate into the session
       // being left.
-      if (unverifiedOwnerRef.current || switchingRef.current || reasoningLockRef.current || (options.requireCanonical && sendLockRef.current)) {
+      if (unverifiedOwnerRef.current || rebindRequiredRef.current || switchingRef.current || reasoningLockRef.current || (options.requireCanonical && sendLockRef.current)) {
         throw new Error('A submission or session switch is already in progress');
       }
       if (options.requireCanonical) sendLockRef.current = true;
@@ -1306,13 +1540,20 @@ export function useHermesChat() {
   const removeSession = useCallback(
     async (sessionId) => {
       if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
+      previewMemoryRef.current.delete(sessionId);
       await removeSessionFromList(sessionId);
       draftMemoryRef.current.write(profile, sessionId, '');
       if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
       if (
+        (!switchingRef.current || pendingSelectionRef.current.includes(sessionId)) &&
+        (
         stateRef.current.storedSessionId === sessionId ||
         stateRef.current.liveSessionId === sessionId
+        )
       ) {
+        setSelectedSessionId(null);
+        setSelectionRetry(null);
+        invalidateReading();
         invalidateAttachmentOwner();
         hydrationRef.current = null;
         sessionGenRef.current += 1;
@@ -1322,7 +1563,7 @@ export function useHermesChat() {
         setDraft(readViewDraft('new'));
       }
     },
-    [removeSessionFromList, invalidateAttachmentOwner, runtime, profile],
+    [removeSessionFromList, invalidateAttachmentOwner, invalidateReading, runtime, profile],
   );
 
   const updateDraft = useCallback((value) => {
@@ -1413,8 +1654,19 @@ export function useHermesChat() {
       const next = name || '';
       if (next === profileName) return;
       profileGenRef.current += 1;
+      manualIntentRef.current.generation += 1;
+      manualIntentRef.current.pending = false;
+      pendingSelectionRef.current = [];
+      setSelectionRetry(null);
+      invalidateReading();
+      previewRequestRef.current?.abort();
+      previewMemoryRef.current.clear();
+      setLatestPreview(null);
+      setSelectedSessionId(null);
       unverifiedOwnerRef.current = false;
       setUnverifiedOwner(false);
+      rebindRequiredRef.current = false;
+      setRebindRequired(false);
       liveAliasesRef.current = {};
       invalidateAttachmentOwner();
       hydrationRef.current = null;
@@ -1429,7 +1681,7 @@ export function useHermesChat() {
       setProfileName(next);
       savePanelState({ ...loadPanelState(), hermesProfile: next });
     },
-    [profileName, sessionTransitions, setPendingModel, setProfileName, invalidateAttachmentOwner, setDraftReasoning, setReasoningError, setUnverifiedOwner],
+    [profileName, sessionTransitions, setPendingModel, setProfileName, invalidateAttachmentOwner, invalidateReading, setDraftReasoning, setReasoningError, setUnverifiedOwner, setSelectionRetry],
   );
 
   const profilesApi = useHermesProfiles({
@@ -1529,10 +1781,24 @@ export function useHermesChat() {
 
   return {
     state,
+    selectedSessionId,
+    selectionRetry,
+    readingToken: readingTokenRef.current === readingToken ? readingToken : null,
+    readingTokenIsCurrent: (token) => Boolean(token && readingTokenRef.current === token &&
+      token.runtime === busyViewRef.current.runtime && token.profile === busyViewRef.current.profile &&
+      token.generation === sessionGenRef.current && token.transport === transportGenerationRef.current &&
+      !unverifiedOwnerRef.current),
+    recentAnswer: latestPreview && latestPreview.runtime === runtime && latestPreview.profile === profile &&
+      latestPreview.generation === sessionGenRef.current && latestPreview.transport === transportGenerationRef.current &&
+      !unverifiedOwnerRef.current ? latestPreview.messages.at(-1) : null,
+    transcriptPreview: transcriptPreview && transcriptPreview.runtime === runtime &&
+      transcriptPreview.profile === profile && transcriptPreview.generation === sessionGenRef.current &&
+      transcriptPreview.transport === transportGenerationRef.current && state.storedSessionId === transcriptPreview.owner
+      ? transcriptPreview : null,
     nativeActivity,
     attachmentOwner,
-    unverifiedOwner,
-    attachmentIsCurrent: (owner) => owner === attachmentOwnerRef.current && !switchingRef.current && !unverifiedOwnerRef.current,
+    unverifiedOwner: unverifiedOwner || rebindRequired,
+    attachmentIsCurrent: (owner) => owner === attachmentOwnerRef.current && !switchingRef.current && !unverifiedOwnerRef.current && !rebindRequiredRef.current,
     attachmentStillOwned: (owner) => owner === attachmentOwnerRef.current,
     sessionSwitching: switchOwner !== null,
     commandNotice,

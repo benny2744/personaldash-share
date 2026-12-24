@@ -114,6 +114,66 @@ test('profile change clears pending timer and reconnect later resumes owned sess
 
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 
+test('an open clears the prior recovery intent before a later disconnect', async () => {
+  const timers = new Map(); let id = 0; const resumed = [];
+  const old = [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window];
+  globalThis.setTimeout = fn => { timers.set(++id, fn); return id; };
+  globalThis.clearTimeout = key => timers.delete(key);
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  let snapshot = { storedSessionId: 'A', manualGeneration: 0, manualPending: false };
+  const rt = runtime(async () => {});
+  const instance = harness({ runtime: rt, cacheStore: () => ({}), getSnapshot: () => snapshot,
+    resumeSessionRef: { current: async id => { resumed.push(id); } }, onConnected: async () => {} });
+  try {
+    instance.render(); await flush();
+    rt.emit('closed'); rt.emit('open');
+    snapshot = { storedSessionId: 'B', manualGeneration: 1, manualPending: false };
+    rt.emit('closed');
+    const [key, retry] = [...timers][0]; timers.delete(key); retry(); await flush();
+    assert.deepEqual(resumed, ['B']);
+  } finally { instance.unmount(); [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window] = old; }
+});
+
+test('failed manual selection while offline still rebinds the original owner', async () => {
+  const timers = new Map(); let id = 0; const resumed = [];
+  const old = [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window];
+  globalThis.setTimeout = fn => { timers.set(++id, fn); return id; };
+  globalThis.clearTimeout = key => timers.delete(key);
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  let snapshot = { storedSessionId: 'A', manualGeneration: 0, manualPending: false };
+  const rt = runtime(async () => {});
+  const instance = harness({ runtime: rt, cacheStore: () => ({}), getSnapshot: () => snapshot,
+    resumeSessionRef: { current: async id => { resumed.push(id); } }, onConnected: async () => {} });
+  try {
+    instance.render(); await flush(); rt.emit('closed');
+    snapshot = { storedSessionId: 'A', manualGeneration: 1, manualPending: false, rebindRequired: true };
+    const [key, retry] = [...timers][0]; timers.delete(key); retry(); await flush();
+    assert.deepEqual(resumed, ['A']);
+  } finally { instance.unmount(); [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window] = old; }
+});
+
+test('manual selection during reconnect prevents restoring the previous owner', async () => {
+  const timers = new Map(); let id = 0, resumed = 0; const pending = deferred();
+  const old = [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window];
+  globalThis.setTimeout = fn => { timers.set(++id, fn); return id; };
+  globalThis.clearTimeout = key => timers.delete(key);
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  let calls = 0, snapshot = { storedSessionId: 'old', manualGeneration: 0, manualPending: false };
+  const rt = runtime(async () => { if (++calls === 2) await pending.promise; });
+  const instance = harness({ runtime: rt, cacheStore: () => ({}), getSnapshot: () => snapshot,
+    resumeSessionRef: { current: async () => { resumed++; } }, onConnected: async () => {} });
+  try {
+    instance.render(); await flush(); rt.emit('closed');
+    const [key, retry] = [...timers][0]; timers.delete(key); retry(); await flush();
+    snapshot = { storedSessionId: 'new', manualGeneration: 1, manualPending: false };
+    pending.resolve(); await flush();
+    assert.equal(resumed, 0);
+  } finally { instance.unmount(); [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window] = old; }
+});
+
 for (const phase of ['initialize', 'resume']) {
   test(`transient ${phase} failure retries even when the socket stays open`, async () => {
     const timers = new Map(); let id = 0, initialized = 0, resumed = 0;
