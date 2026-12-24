@@ -14,7 +14,7 @@ async function openFixture(page, viewport) {
   await page.route('**/*', async route => {
     const url = route.request().url();
     if (url === 'https://fixture.invalid/') {
-      await route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><link rel="icon" href="data:,"><style>.hidden{display:none}</style></head><body><div id="root"></div><script src="/bundle.js"></script></body></html>' });
+      await route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><link rel="icon" href="data:,"><style>.hidden{display:none}[aria-label="Recent history preview"]{height:150px;overflow-y:auto}</style></head><body><div id="root"></div><script src="/bundle.js"></script></body></html>' });
     } else if (url === 'https://fixture.invalid/bundle.js') {
       await route.fulfill({ contentType: 'text/javascript', body: script });
     } else {
@@ -48,6 +48,53 @@ async function transition(page, mode) {
 
 for (const [name, viewport] of [['desktop', { width: 1280, height: 800 }], ['short mobile', { width: 390, height: 568 }]]) {
   test.describe(name, () => {
+    test('sidebar cold selection keeps a passive answer while binding', async ({ page }) => {
+      const unexpected = await openFixture(page, viewport);
+      await stageOrigin(page);
+      await page.evaluate(() => {
+        let release;
+        const promise = new Promise(resolve => { release = resolve; });
+        window.fixture.control.lookup = { promise, release };
+        window.fixture.control.mode = 'cold';
+        window.fixture.protocol.length = 0;
+        window.fixture.calls.length = 0;
+        window.fixture.inspect = true;
+      });
+      if (name === 'short mobile') await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+      await page.getByRole('button', { name: /Session B/ }).click();
+      const preview = page.getByLabel('Recent history preview');
+      await expect(preview.locator('strong')).toHaveText('Saved answer');
+      await page.evaluate(() => window.fixture.control.emitState('connecting'));
+      await expect(preview.locator('strong')).toHaveText('Saved answer');
+      await page.evaluate(() => window.fixture.control.emitState('open'));
+      await expect(preview.locator('a, img, input, script')).toHaveCount(0);
+      await expect(page.getByText('A-screenshot.png')).toHaveCount(0);
+      await page.getByRole('button', { name: 'Keep reading' }).click();
+      await preview.evaluate(element => {
+        element.scrollTop = 120;
+        const range = document.createRange();
+        range.selectNodeContents(element.querySelector('strong'));
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        element.dataset.savedScroll = String(element.scrollTop);
+      });
+      expect(Number(await preview.getAttribute('data-saved-scroll'))).toBeGreaterThan(0);
+      await page.evaluate(() => window.fixture.control.lookup.release(null));
+      await expect.poll(() => page.evaluate(() => window.fixture.chat.state.storedSessionId)).toBe('B');
+      await expect(page.getByRole('button', { name: 'Jump to live' })).toBeVisible();
+      expect(await preview.evaluate(element => ({ selection: window.getSelection().toString(), scroll: String(element.scrollTop), saved: element.dataset.savedScroll }))).toEqual({ selection: 'Saved answer', scroll: await preview.getAttribute('data-saved-scroll'), saved: await preview.getAttribute('data-saved-scroll') });
+      await expect(page.getByRole('textbox', { name: 'Message Hermes' })).toBeDisabled();
+      await page.getByRole('button', { name: 'Jump to live' }).click();
+      await expect(page.getByRole('textbox', { name: 'Message Hermes' })).toBeEnabled();
+      await expect(page.getByText('Canonical answer')).toBeVisible();
+      const result = await page.evaluate(() => ({ protocol: window.fixture.protocol, calls: window.fixture.calls, violations: window.fixture.violations }));
+      expect(result.protocol.filter(call => call.method === 'resume')).toEqual([{ method: 'resume', id: 'B' }]);
+      expect(result.protocol.filter(call => call.method === 'canonical')).toEqual([{ method: 'canonical', id: 'B' }]);
+      expect(result.calls).toEqual([]);
+      expect(result.violations).toEqual([]);
+      expect(unexpected).toEqual([]);
+    });
     for (const mode of ['manual', 'changed', 'tip']) {
       test(`${mode}: destination never renders origin and sends only B`, async ({ page }) => {
         const unexpected = await openFixture(page, viewport);
@@ -123,3 +170,65 @@ test('picker image attaches to the verified live owner before submission', async
   expect(calls[1]).toEqual({ method: 'submit', args: ['A', 'A caption'] });
   expect(unexpected).toEqual([]);
 });
+
+test('cached normalized preview remains visible while metadata delays readiness', async ({ page }) => {
+  const unexpected = await openFixture(page, { width: 1280, height: 800 });
+  await page.evaluate(() => {
+    let release;
+    const promise = new Promise(resolve => { release = resolve; });
+    window.fixture.control.metadata = { promise, release };
+    window.fixture.control.cache = { B: { messages: [
+      { id: 1, role: 'user', content: 'cached question' },
+      { id: 2, role: 'tool', tool_call_id: 'cached-tool', name: 'lookup', content: 'result' },
+      { id: 3, role: 'assistant', content: '![external image](https://example.invalid/image.png) [external link](https://example.invalid/) <img src="https://example.invalid/html.png">' },
+    ] } };
+    window.fixture.chat.resumeSession('B');
+  });
+  await expect(page.getByText('Cached preview · checking history')).toBeVisible();
+  await expect(page.getByText('cached question')).toBeVisible();
+  const cached = page.getByLabel('Cached history preview');
+  await expect(cached.getByText('external image')).toBeVisible();
+  await expect(cached.getByText('external link')).toBeVisible();
+  await expect(cached.locator('a, img, input, button, iframe, script')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => {
+    const preview = window.fixture.chat.transcriptPreview;
+    return preview?.tools[0]?.tool_id === 'cached-tool' && preview.tools[0].turn_id === preview.messages[0].turn_id;
+  })).toBe(true);
+  await expect(page.locator('[aria-label="Message Hermes"]')).toBeDisabled();
+  await expect(page.locator('button[aria-label="Send"]')).toBeDisabled();
+  await page.evaluate(() => window.fixture.control.metadata.release({ message_count: 0 }));
+  await expect(page.getByText('Cached preview · checking history')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Message Hermes' })).toBeEnabled();
+  expect(unexpected).toEqual([]);
+});
+
+for (const input of ['touch', 'keyboard', 'desktop']) {
+  test(`cold selection accepts ${input} input without moving the session row`, async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: input === 'touch' });
+    const page = await context.newPage();
+    const unexpected = await openFixture(page, { width: 1280, height: 800 });
+    await page.evaluate(() => {
+      let release;
+      const promise = new Promise(resolve => { release = resolve; });
+      window.fixture.control.lookup = { promise, release };
+      window.fixture.control.mode = 'cold';
+    });
+    const row = page.getByRole('button', { name: /Session B/ });
+    const before = await row.boundingBox();
+    if (input === 'touch') await row.tap();
+    else if (input === 'keyboard') { await row.focus(); await page.keyboard.press('Enter'); }
+    else {
+      await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2);
+      await page.mouse.down();
+      expect(await row.boundingBox()).toEqual(before);
+      await page.mouse.up();
+    }
+    await expect(page.getByLabel('Recent history preview')).toBeVisible();
+    expect(await row.boundingBox()).toEqual(before);
+    await expect(page.getByRole('textbox', { name: 'Message Hermes' })).toBeDisabled();
+    await page.evaluate(() => window.fixture.control.lookup.release(null));
+    await expect(page.getByRole('textbox', { name: 'Message Hermes' })).toBeEnabled();
+    expect(unexpected).toEqual([]);
+    await context.close();
+  });
+}

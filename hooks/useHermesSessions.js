@@ -26,6 +26,8 @@ export function useHermesSessions({
   cacheStore,
   profile,
   getActiveSessionIds,
+  onPrefetchSnapshot,
+  canPrefetch,
 }) {
   const [sessions, setSessions] = useState([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -39,6 +41,12 @@ export function useHermesSessions({
   const listGenerationRef = useRef(0);
   const listAliveRef = useRef(false);
   const listWritesRef = useRef(new Map());
+  const initialListRef = useRef(null);
+  const prefetchFlightsRef = useRef(new Map());
+  const prefetchWritesRef = useRef(new Map());
+  const waitForPrefetchWrite = useCallback(async (sessionId) => {
+    await prefetchWritesRef.current.get(JSON.stringify([profile, sessionId]))?.catch(() => {});
+  }, [profile]);
   const runtimeRef = useRef(runtime);
   const profileRef = useRef(profile);
   const pinnedIdsRef = useRef(pinnedIds);
@@ -82,7 +90,7 @@ export function useHermesSessions({
       const isCurrent = () =>
         prefetchRunRef.current === run &&
         runtimeRef.current === reqRuntime &&
-        profileRef.current === reqProfile;
+        profileRef.current === reqProfile && (!canPrefetch || canPrefetch());
       prefetchTimerRef.current = setTimeout(
         async () => {
           prefetchTimerRef.current = null;
@@ -94,23 +102,38 @@ export function useHermesSessions({
             if (!isCurrent()) return;
             const sessionId =
               row?.session_id || row?.id || (typeof row === 'string' ? row : null);
-            if (!sessionId) continue;
+            if (!sessionId || activeSessionIdsRef.current?.().includes(sessionId)) continue;
+            const key = JSON.stringify([reqProfile, sessionId]);
+            if (prefetchFlightsRef.current.has(key)) continue;
+            const stillCurrent = () => isCurrent() && !(activeSessionIdsRef.current?.() || []).includes(sessionId);
             try {
               const cached = await readTranscript(
                 cacheStore(),
                 sessionId,
                 reqProfile,
               );
-              if (!isCurrent()) return;
-              if (!transcriptNeedsPrefetch(cached, row)) continue;
-              await prefetchTranscript({
+              if (!stillCurrent()) continue;
+              if (!transcriptNeedsPrefetch(cached, row) || prefetchFlightsRef.current.has(key)) continue;
+              const flight = prefetchTranscript({
                 sessionId,
                 sessionRow: row,
                 cached,
                 fetchMessages: reqRuntime.sessions.getMessages,
                 store: cacheStore(),
                 profile: reqProfile,
+                isCurrent: stillCurrent,
+                onWrite: (write) => {
+                  prefetchWritesRef.current.set(key, write);
+                  void write.finally(() => {
+                    if (prefetchWritesRef.current.get(key) === write) prefetchWritesRef.current.delete(key);
+                  }).catch(() => {});
+                },
+                onSnapshot: (messages, title) => onPrefetchSnapshot?.(sessionId, messages, title, reqRuntime, reqProfile),
               });
+              prefetchFlightsRef.current.set(key, flight);
+              try { await flight; } finally {
+                if (prefetchFlightsRef.current.get(key) === flight) prefetchFlightsRef.current.delete(key);
+              }
             } catch {
               // Best-effort: leave the cache as-is for this session.
             }
@@ -119,7 +142,7 @@ export function useHermesSessions({
         PREFETCH_DELAY_MS,
       );
     },
-    [cacheStore, profile, runtime],
+    [cacheStore, profile, runtime, onPrefetchSnapshot, canPrefetch],
   );
 
   // Prefetch work never survives a profile/runtime swap or unmount.
@@ -135,6 +158,7 @@ export function useHermesSessions({
     runtimeRef.current = runtime;
     profileRef.current = profile;
     listAliveRef.current = true;
+    initialListRef.current = null;
     submittedQueryRef.current = String(queryRef.current || '').trim();
     setSessions([]);
     setSessionsLoading(true);
@@ -182,11 +206,31 @@ export function useHermesSessions({
   }, [refreshPins]);
 
   const refreshSessions = useCallback(
-    async (search) => {
+    async (search, initial = false) => {
       const reqRuntime = runtime;
       const reqProfile = profile;
       const cacheProfile = reqProfile || 'default';
       if (!listAliveRef.current || runtimeRef.current !== reqRuntime || profileRef.current !== reqProfile) return;
+      if (!initial && search === undefined && runtime.connectionState === 'open' && initialListRef.current) {
+        const flight = initialListRef.current;
+        if (flight.generation === listGenerationRef.current) {
+          if (!submittedQueryRef.current && !flight.applied) {
+            const cached = await readSessionList(cacheStore(), reqProfile).catch(() => null);
+            if (listAliveRef.current && runtimeRef.current === reqRuntime && profileRef.current === reqProfile &&
+                listGenerationRef.current === flight.generation && !submittedQueryRef.current && !flight.applied && cached?.sessions?.length) {
+              setSearching(false); setSessions(cached.sessions); setSessionsError(null);
+            }
+          }
+          const succeeded = await flight.promise;
+          if (initialListRef.current === flight) initialListRef.current = null;
+          if (succeeded) {
+            if (flight.list && listGenerationRef.current === flight.generation) scheduleTranscriptPrefetch(flight.list);
+            return;
+          }
+          if (!listAliveRef.current || runtimeRef.current !== reqRuntime || profileRef.current !== reqProfile ||
+              listGenerationRef.current !== flight.generation) return;
+        } else if (initialListRef.current === flight) initialListRef.current = null;
+      }
       if (search !== undefined) submittedQueryRef.current = String(search || '').trim();
       const submitted = submittedQueryRef.current;
       const generation = ++listGenerationRef.current;
@@ -197,7 +241,7 @@ export function useHermesSessions({
       const searching = Boolean(submitted);
       // Local-first: cached session list renders immediately (never for search
       // results — those are always live).
-      if (!searching) {
+      if (!searching && !initial && runtime.connectionState === 'open') {
         await listWritesRef.current.get(cacheProfile)?.catch(() => {});
         if (!isCurrent()) return;
         const cached = await readSessionList(cacheStore(), reqProfile);
@@ -231,6 +275,10 @@ export function useHermesSessions({
           if (isCurrent()) {
             setSearching(false);
             setSessions(list);
+            if (initialListRef.current?.generation === generation) {
+              initialListRef.current.applied = true;
+              initialListRef.current.list = list;
+            }
             const previous = listWritesRef.current.get(cacheProfile);
             const write = (previous || Promise.resolve()).catch(() => {}).then(() => {
               if (isCurrent()) return writeSessionList(cacheStore(), list, reqProfile);
@@ -248,12 +296,23 @@ export function useHermesSessions({
         }
       } catch (error) {
         if (isCurrent()) setSessionsError(error.message || String(error));
+        return false;
       } finally {
         if (isCurrent()) setSessionsLoading(false);
       }
+      return true;
     },
     [cacheStore, cancelPrefetch, profile, runtime, scheduleTranscriptPrefetch],
   );
+
+  const startInitialList = useCallback(() => {
+    if (initialListRef.current) return initialListRef.current.promise;
+    if (submittedQueryRef.current) return;
+    const flight = { generation: listGenerationRef.current + 1, applied: false, promise: null };
+    initialListRef.current = flight;
+    flight.promise = refreshSessions(undefined, true);
+    return flight.promise;
+  }, [refreshSessions]);
 
   const renameSession = useCallback(
     async (sessionId, title) => {
@@ -332,6 +391,8 @@ export function useHermesSessions({
 
   return {
     sessions,
+    waitForPrefetchWrite,
+    startInitialList,
     sessionsLoading,
     sessionsError,
     query,

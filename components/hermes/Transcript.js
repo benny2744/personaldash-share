@@ -20,6 +20,7 @@ function Transcript({
   displayStatus,
   statusDetail,
   error,
+  opening = false,
   sessionKey = '',
 }) {
   const endRef = useRef(null);
@@ -138,7 +139,7 @@ function Transcript({
         >
           <div className="mx-auto flex max-w-[min(72rem,100%)] flex-col gap-3">
             {rows.length === 0 ? (
-              <p className="py-4 text-center text-sm text-[var(--text-secondary)]">Ask Hermes anything</p>
+              <p className="py-4 text-center text-sm text-[var(--text-secondary)]">{opening ? 'Opening chat…' : 'Ask Hermes anything'}</p>
             ) : null}
 
             {rows.map((row) => {

@@ -28,6 +28,8 @@ import PromptDialogs from './PromptDialogs';
 import ModelSwitchDialog from './ModelSwitchDialog';
 import SessionSidebar from './SessionSidebar';
 import Transcript from './Transcript';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import RecoveryPanel from './RecoveryPanel';
 import WorkspacePanel from './WorkspacePanel';
 import { selectDisplayStatus, formatChatTitle, createTitleOwner } from '@/lib/hermes/displayStatus';
@@ -35,7 +37,47 @@ import { useHermesTaskStatus } from '@/hooks/useHermesTaskStatus';
 import { nativeActivityStatus } from '@/lib/hermes/nativeActivity';
 import { sessionTaskStatus } from '@/lib/hermes/taskStatusProjection';
 
+const passiveMarkdown = {
+  a: ({ children }) => <span>{children}</span>,
+  img: ({ alt }) => <span>{alt || '[image]'}</span>,
+  input: () => null,
+};
+
+function CachedHistory({ preview }) {
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <div data-layout="chat-session-header" className="flex min-h-8 shrink-0 items-center border-b border-[var(--border)] px-4 text-sm font-semibold">{preview.title || 'Hermes Chat'}</div>
+    <div role="status" className="border-b border-[var(--border)] px-4 py-1 text-xs text-[var(--muted-foreground)]">Cached preview · checking history</div>
+    <div aria-label="Cached history preview" className="chat-markdown chat-prose min-h-0 flex-1 overflow-y-auto break-words px-4 pb-3 text-sm [overflow-wrap:anywhere]">
+      {preview.messages.filter(message => message.role === 'user' || message.role === 'assistant').map((message, index) => <article key={index}>
+        <div className="mt-3 font-semibold">{message.role === 'user' ? 'You' : 'Assistant'}</div>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={passiveMarkdown}>{typeof message.content === 'string' ? message.content : ''}</ReactMarkdown>
+      </article>)}
+    </div>
+  </div>;
+}
+
+function RecentAnswer({ answer, kept, onKeep, onJump }) {
+  const pointerKept = useRef(false);
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <div className="shrink-0 px-4 pt-2 text-xs">
+      <p role="status">{kept ? 'Reading saved answer' : 'Recent answer · checking history'}</p>
+      <button type="button" className="py-1 underline" onPointerDown={() => { if (!kept) { pointerKept.current = true; onKeep(); } }} onClick={() => { if (pointerKept.current) pointerKept.current = false; else if (kept) onJump(); else onKeep(); }}>{kept ? 'Jump to live' : 'Keep reading'}</button>
+    </div>
+    <div aria-label="Recent history preview" className="chat-markdown chat-prose min-h-0 flex-1 overflow-y-auto break-words px-4 pb-3 text-sm [overflow-wrap:anywhere]">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={passiveMarkdown}>{answer.content || ''}</ReactMarkdown>
+    </div>
+  </div>;
+}
+
 export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], labMode = false }) {
+  const [reading, setReading] = useState(null);
+  const selectedId = chat.selectedSessionId;
+  const preBind = Boolean(chat.state.switching);
+  const boundSelection = Boolean(chat.state.storedSessionId);
+  const previewAllowed = !chat.unverifiedOwner && !chat.bootstrapError && !chat.state.error && ['open', 'connecting'].includes(chat.state.connectionState);
+  const retained = reading && previewAllowed && chat.readingTokenIsCurrent(reading.token) ? reading : null;
+  const recent = retained?.answer || (previewAllowed && chat.readingTokenIsCurrent(chat.readingToken) ? chat.recentAnswer : null);
+  useEffect(() => { if (reading && !retained) setReading(null); }, [reading, retained]);
   const searchParams = useSearchParams();
   const initialChatMode = searchParams.get('chatMode');
   const initialDingTalkConversationId = searchParams.get('c');
@@ -99,6 +141,9 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
   const chatMode = panels.chatMode || 'hermes';
   const statusPartition = statusPartitions.find((item) => item.uiProfile === (chat.profile || ''));
   const activeSessionKey = chat.state.storedSessionId || chat.state.liveSessionId;
+  const selectedRow = chat.sessions.find(row => (row.id || row.session_id) === selectedId || row.stored_session_id === selectedId);
+  const retryRow = chat.sessions.find(row => (row.id || row.session_id) === chat.selectionRetry || row.stored_session_id === chat.selectionRetry);
+  const openingTitle = selectedRow?.title || selectedRow?.preview || 'Opening chat…';
   const taskStatus = useHermesTaskStatus(statusPartition, chat.state.taskStatusFences);
   // Live roster evidence for the opened session (subagent/background counts).
   const nativeRow = chat.nativeActivity?.[activeSessionKey] ||
@@ -116,8 +161,8 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
     return () => { owner.restore(); titleOwner.current = null; };
   }, [hydrated, chatMode]);
   useEffect(() => {
-    titleOwner.current?.update(formatChatTitle(displayStatus.label, chat.state.title));
-  }, [hydrated, chatMode, displayStatus.label, chat.state.title]);
+    titleOwner.current?.update(formatChatTitle(preBind ? 'Opening' : displayStatus.label, preBind ? openingTitle : chat.state.title));
+  }, [hydrated, chatMode, displayStatus.label, chat.state.title, preBind, openingTitle]);
 
   const setChatMode = (chatMode) =>
     setPanels((current) => ({ ...current, chatMode }));
@@ -234,9 +279,9 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
               sessions={chat.sessions}
               loading={chat.sessionsLoading}
               error={chat.sessionsError}
-              activeId={chat.state.storedSessionId || chat.state.liveSessionId}
-              activeLiveId={chat.state.liveSessionId}
-              currentStatus={displayStatus}
+              activeId={selectedId || chat.state.storedSessionId || chat.state.liveSessionId}
+              activeLiveId={preBind ? null : chat.state.liveSessionId}
+              currentStatus={preBind ? null : displayStatus}
               query={chat.query}
               onQueryChange={chat.setQuery}
               onSearch={chat.refreshSessions}
@@ -296,24 +341,33 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
               {chat.bootstrapError}
             </div>
           ) : null}
+          {chat.selectionRetry ? <div role="status" className="border-b px-4 py-2 text-sm">Could not open {retryRow?.title || retryRow?.preview || 'this chat'}. <button type="button" className="underline" onClick={() => { void chat.resumeSession(chat.selectionRetry).catch(() => {}); }}>Retry</button></div> : null}
+          {recent ? <div className="flex min-h-0 flex-1 flex-col">
+            <div data-layout="chat-session-header" className="flex min-h-8 shrink-0 items-center border-b border-[var(--border)] px-4 text-sm font-semibold">{preBind ? openingTitle : chat.state.title || 'Hermes Chat'}</div>
+            <RecentAnswer answer={recent} kept={Boolean(retained)} onKeep={() => setReading({ token: chat.readingToken, answer: recent })} onJump={() => setReading(null)} />
+          </div> : <>
+          {chat.transcriptPreview ? <CachedHistory preview={chat.transcriptPreview} /> : <div className="flex min-h-0 flex-1 flex-col">
           <Transcript
-            messages={chat.state.messages.filter(message => !message.recovery)}
-            tools={chat.state.tools}
-            delegations={chat.state.delegations}
-            title={chat.state.title}
+            messages={preBind && !boundSelection ? [] : chat.state.messages.filter(message => !message.recovery)}
+            tools={preBind && !boundSelection ? [] : chat.state.tools}
+            delegations={preBind ? [] : chat.state.delegations}
+            title={preBind ? openingTitle : chat.state.title}
             connectionState={chat.state.connectionState}
-            displayStatus={displayStatus}
-            statusDetail={displayStatus.detail}
-            error={chat.state.error}
+            displayStatus={preBind ? null : displayStatus}
+            statusDetail={preBind ? '' : displayStatus.detail}
+            error={preBind ? null : chat.state.error}
             sessionKey={
               chat.state.liveSessionId || chat.state.storedSessionId || ''
             }
+            opening={preBind}
           />
-          <RecoveryPanel messages={chat.state.messages} uncertain={chat.state.hydrationUncertain} />
-          {chat.modelConfirmation ? (
+          </div>}
+          </>}
+          {!preBind && !recent ? <RecoveryPanel messages={chat.state.messages} uncertain={chat.state.hydrationUncertain} /> : null}
+          {!preBind && !recent && chat.modelConfirmation ? (
             <ModelSwitchDialog confirmation={chat.modelConfirmation} onDecision={chat.respondToModelSwitch} />
           ) : null}
-          <PromptDialogs
+          {!preBind && !recent ? <PromptDialogs
             approval={chat.state.approval}
             clarify={chat.state.clarify}
             sudo={chat.state.sudo}
@@ -321,10 +375,11 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onApproval={chat.respondApproval}
             onClarify={chat.respondClarify}
             onSecret={chat.respondSecret}
-          />
-          <div style={{ display: chat.state.switching || chat.sessionSwitching ? 'none' : 'contents' }}>
+          /> : null}
+          <div className="relative shrink-0">
           <Composer
             key={chat.attachmentOwner}
+            switching={chat.state.switching || chat.sessionSwitching}
             attachmentOwner={chat.attachmentOwner}
             attachmentIsCurrent={chat.attachmentIsCurrent}
             attachmentStillOwned={chat.attachmentStillOwned}
@@ -337,7 +392,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onStop={chat.stop}
             running={chat.state.running}
             disabled={
-              Boolean(chat.bootstrapError) || Boolean(chat.state.switching) || chat.sessionSwitching || chat.unverifiedOwner || chat.reasoningChanging
+              Boolean(chat.bootstrapError) || Boolean(chat.state.switching) || chat.sessionSwitching || chat.unverifiedOwner || chat.reasoningChanging || Boolean(recent)
             }
             offline={!isOnline}
             chatState={chat.state}
@@ -370,7 +425,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
           </div>
         </div>
 
-        {showWorkspace ? (
+        {showWorkspace && !preBind && !recent ? (
           <>
             <div
               className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--accent-muted)]"
@@ -450,9 +505,9 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
               sessions={chat.sessions}
               loading={chat.sessionsLoading}
               error={chat.sessionsError}
-              activeId={chat.state.storedSessionId || chat.state.liveSessionId}
-              activeLiveId={chat.state.liveSessionId}
-              currentStatus={displayStatus}
+              activeId={selectedId || chat.state.storedSessionId || chat.state.liveSessionId}
+              activeLiveId={preBind ? null : chat.state.liveSessionId}
+              currentStatus={preBind ? null : displayStatus}
               query={chat.query}
               onQueryChange={chat.setQuery}
               onSearch={chat.refreshSessions}
@@ -460,9 +515,9 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
                 await chat.createSession();
                 setMobileSessionsOpen(false);
               }}
-              onSelect={async (id) => {
-                await chat.resumeSession(id);
+              onSelect={(id) => {
                 setMobileSessionsOpen(false);
+                Promise.resolve().then(() => chat.resumeSession(id)).catch(() => {});
               }}
               onRename={chat.renameSession}
               onDelete={chat.removeSession}
@@ -477,7 +532,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
         </div>
       ) : null}
 
-      {mobileWorkspaceOpen ? (
+      {mobileWorkspaceOpen && !preBind && !recent ? (
         <div className="fixed inset-0 z-[60]">
           <button
             type="button"

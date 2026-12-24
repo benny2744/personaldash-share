@@ -34,7 +34,7 @@ const deferred = () => { let resolve, reject; const promise = new Promise((a, b)
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 function fixture() {
   const requests = [];
-  const runtime = { sessions: {
+  const runtime = { connectionState: 'open', sessions: {
     list() { const d = deferred(); requests.push({ type: 'list', ...d }); return d.promise; },
     search(query) { const d = deferred(); requests.push({ type: 'search', query, ...d }); return d.promise; },
   } };
@@ -55,6 +55,23 @@ test('late recent response cannot replace an explicitly submitted search', async
     f.requests[0].resolve({ sessions: [{ id: 'recent' }] }); await flush();
     assert.deepEqual(f.h.value.sessions, [{ id: 'match' }]);
     assert.equal(f.h.value.searching, true);
+  } finally { f.close(); }
+});
+
+test('initial roster starts before open and shares the open refresh without reading cache early', async () => {
+  const f = fixture(); let reads = 0;
+  f.props.runtime.connectionState = 'connecting';
+  f.store.getRecord = async () => { reads++; return null; };
+  try {
+    const initial = f.h.value.startInitialList(); await flush();
+    assert.equal(f.requests.length, 1);
+    assert.equal(reads, 0);
+    f.props.runtime.connectionState = 'open';
+    const refresh = f.h.value.refreshSessions(); await flush();
+    assert.equal(f.requests.length, 1);
+    f.requests[0].resolve({ sessions: [{ id: 'live' }] });
+    await Promise.all([initial, refresh]); await flush();
+    assert.deepEqual(f.h.value.sessions, [{ id: 'live' }]);
   } finally { f.close(); }
 });
 

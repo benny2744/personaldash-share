@@ -113,6 +113,8 @@ and attachments editable. An ambiguous acknowledgement or failure after turn
 activity leaves the outcome unknown: inspect the conversation before retrying to
 avoid duplicate sends. There is no automatic retry or fallback image delivery.
 
+When opening a session, a passive recent answer or a read-only cached transcript may appear while history is checked. Keep reading retains a recent answer until you choose Jump to live; the composer unlocks after reconciliation and draft restoration. A failed selection offers a retry for that chat.
+
 On reconnect, pending sends remain owned by the same logical session until its
 binding is confirmed. If the session identity cannot be verified, reopen the
 session or start a new chat; detached attachments are held only in memory and
