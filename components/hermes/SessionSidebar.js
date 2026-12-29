@@ -1,11 +1,11 @@
 'use client';
 
-import { useMemo } from 'react';
-import { MoreHorizontal, Pin, Plus, Search, Trash2 } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { ChevronRight, MoreHorizontal, Pin, Plus, Search, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import ProfilePicker from './ProfilePicker';
+import { useHermesSessions, useProfileSectionRefresh } from '@/hooks/useHermesSessions';
 import StatusIndicator from './StatusIndicator';
 import { groupSessions } from '@/lib/hermes/sessionOrder';
 import { epochToMs } from '@/lib/hermes/time';
@@ -39,7 +39,7 @@ function formatWhen(value) {
   }
 }
 
-export default function SessionSidebar({
+function SessionList({
   sessions,
   loading,
   error,
@@ -58,12 +58,18 @@ export default function SessionSidebar({
   pinnedIds,
   onTogglePin,
   searching,
-  profiles,
-  activeProfile,
-  onSelectProfile,
+  headerToggle,
   className,
   style,
 }) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchButtonRef = useRef(null);
+  const closeSearch = () => {
+    onQueryChange?.('');
+    onSearch?.('');
+    setSearchOpen(false);
+    searchButtonRef.current?.focus();
+  };
   const groups = useMemo(() => groupSessions(sessions.map(session => {
     const id = session.id || session.session_id;
     const active = Boolean(activeId && (activeId === id || activeId === session.stored_session_id));
@@ -80,16 +86,18 @@ export default function SessionSidebar({
     <aside
       style={style}
       className={cn(
-        'flex h-full min-w-0 flex-col border-r border-[var(--border)] bg-[var(--bg-secondary)]',
+        'flex h-full min-h-0 min-w-0 flex-col border-r border-[var(--border)] bg-[var(--bg-secondary)]',
         className,
       )}
     >
-      <div className="flex items-center gap-2 border-b border-[var(--border)] p-3">
-        <ProfilePicker
-          profiles={profiles}
-          activeProfile={activeProfile}
-          onSelect={onSelectProfile}
-        />
+      <div className="flex min-w-0 items-center gap-1 border-b border-[var(--border)] p-2 text-[var(--accent)]">
+        {headerToggle}
+        <Button ref={searchButtonRef} size="icon" variant="ghost" className="shrink-0" aria-label="Search sessions" aria-expanded={searchOpen} onClick={() => {
+          if (searchOpen) closeSearch();
+          else setSearchOpen(true);
+        }}>
+          <Search size={16} />
+        </Button>
         <Button
           size="icon"
           className="shrink-0"
@@ -100,17 +108,19 @@ export default function SessionSidebar({
           <Plus size={18} />
         </Button>
       </div>
-      <div className="flex gap-2 border-b border-[var(--border)] p-3">
+      {searchOpen ? <div className="flex gap-2 border-b border-[var(--border)] p-3">
         <div className="relative flex-1">
           <Search
             size={14}
             className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
           />
           <Input
+            autoFocus
             value={query}
             onChange={(event) => onQueryChange?.(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Enter') onSearch?.(query);
+              if (event.key === 'Escape') { event.stopPropagation(); closeSearch(); }
             }}
             placeholder="Search sessions"
             className="pl-8"
@@ -119,7 +129,7 @@ export default function SessionSidebar({
         <Button size="sm" variant="secondary" onClick={() => onSearch?.(query)}>
           Go
         </Button>
-      </div>
+      </div> : null}
       <ScrollArea className="relative flex-1">
         {loading ? <div role="status" className="pointer-events-none sticky top-0 z-10 h-0 text-right text-xs text-[var(--text-muted)]"><span className="bg-[var(--surface-container-low)] px-2">Loading sessions…</span></div> : null}
         {taskStatus && taskStatus.status !== 'fresh' && !trackedSessionIds.length ? <div className="p-3 text-xs text-[var(--text-muted)]">Task status: {taskStatus.status} · incomplete coverage</div> : null}
@@ -224,4 +234,39 @@ export default function SessionSidebar({
       </ScrollArea>
     </aside>
   );
+}
+
+const neverPrefetch = () => false;
+
+function ProfileSection({ chat, owner, label, activeId, activeLiveId, currentStatus, taskStatus, onSelected }) {
+  const api = useHermesSessions({ runtime: chat.sidebarRuntime(owner), cacheStore: chat.sidebarCacheStore, profile: owner, canPrefetch: neverPrefetch, onSessionDeleted: chat.onSessionDeleted, getDeletionGeneration: chat.getDeletionGeneration });
+  const active = chat.profile === owner;
+  const [expanded, setExpanded] = useState(true);
+  useProfileSectionRefresh(active, api);
+  const list = active ? chat : api;
+  const header = <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)} title={label} className="flex min-h-9 min-w-0 flex-1 items-center gap-2 px-1 text-left text-base font-bold text-[var(--accent)]"><ChevronRight size={14} className={cn('shrink-0', expanded && 'rotate-90')} /><span className="truncate">{label}</span></button>;
+  return <section aria-label={label} className={cn('flex min-h-0 flex-col', expanded && 'flex-1')}>
+    <div className={cn('flex min-h-0 flex-1 flex-col', !expanded && 'hidden')}><SessionList key={String(active)} headerToggle={header} sessions={list.sessions} loading={list.sessionsLoading} error={list.sessionsError}
+      activeId={active ? activeId : null} activeLiveId={active ? activeLiveId : null} currentStatus={active ? currentStatus : null}
+      nativeActivity={active ? chat.nativeActivity : null} taskStatus={active ? taskStatus : null}
+      query={list.query} onQueryChange={list.setQuery} onSearch={list.refreshSessions}
+      onNew={() => { chat.selectProfile(owner, null, true); onSelected?.(); }}
+      onSelect={id => { chat.selectProfile(owner, id); onSelected?.(); }}
+      onRename={active ? chat.renameSession : api.renameSession} onDelete={active ? chat.removeSession : api.removeSession}
+      pinnedIds={list.pinnedIds} onTogglePin={list.togglePin} searching={list.searching} /></div>
+    {!expanded && <div className="flex items-center border-b border-[var(--border)] p-2">{header}</div>}
+  </section>;
+}
+
+export default function SessionSidebar({ chat, activeId, activeLiveId, currentStatus, taskStatus, onSelected, className, style }) {
+  const seen = new Set();
+  const defaultName = chat.profiles.find(row => row.isDefault)?.name;
+  const rows = (chat.profiles.length ? chat.profiles : [{ name: chat.profile || 'Default', isDefault: !chat.profile }]).filter(row => {
+    const owner = row.isDefault ? '' : row.name;
+    if ((!row.isDefault && owner === defaultName) || seen.has(owner)) return false;
+    seen.add(owner); return true;
+  });
+  return <aside style={style} className={cn('flex h-full min-w-0 flex-col overflow-hidden border-r border-[var(--border)] bg-[var(--bg-secondary)]', className)}>
+    {rows.map(row => <ProfileSection key={row.isDefault ? '' : row.name} chat={chat} owner={row.isDefault ? '' : row.name} label={row.displayName || row.name || 'Default'} activeId={activeId} activeLiveId={activeLiveId} currentStatus={currentStatus} taskStatus={taskStatus} onSelected={onSelected} />)}
+  </aside>;
 }

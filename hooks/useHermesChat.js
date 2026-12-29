@@ -20,7 +20,7 @@ import { createDraftMemory, submissionIsCurrent, supersededSubmissionError } fro
 import { isPastedImage, prepareAttachments } from '@/lib/hermes/attachments';
 import { flushCompletedTranscript, reconcileTranscript } from '@/lib/hermes/transcriptSync';
 import { canonicalCommitMatches, canonicalRefreshEligible, createIdleCanonicalRefresh } from '@/lib/hermes/idleCanonicalRefresh';
-import { fetchCanonicalRestSnapshot, findCanonicalVoiceReply, voiceTurnOwnership } from '@/lib/hermes/canonicalRefresh';
+import { canonicalScopeMatches, fetchCanonicalRestSnapshot, findCanonicalVoiceReply, voiceTurnOwnership } from '@/lib/hermes/canonicalRefresh';
 import { fetchPreviewExchange, projectPreviewExchange } from '@/lib/hermes/transcriptPrefetch';
 import { createSessionTransitions } from '@/lib/hermes/sessionTransitions';
 import { resolveResumeTarget } from '@/lib/hermes/resumeTarget';
@@ -35,15 +35,16 @@ import {
   savePanelState,
 } from '@/lib/hermes/panelState';
 import { getLocalStore } from '@/lib/cache/localStore';
-import { readTranscript, writeTranscript } from '@/lib/cache/hermesCache';
+import { deleteTranscript, readTranscript, writeTranscript } from '@/lib/cache/hermesCache';
 import { markSync } from '@/lib/cache/diagnostics';
 import { useHermesConnection } from './useHermesConnection';
-import { useHermesSessions } from './useHermesSessions';
+import { useHermesSessions, profileAuthorizationEpoch, profileAuthorizationDenied, clearProfileAuthorizationDenial, denyProfileAuthorization, subscribeAuthorizationDenial } from './useHermesSessions';
 import { useHermesProfiles } from './useHermesProfiles';
 import { useHermesModels } from './useHermesModels';
 import { useNativeActivity } from './useNativeActivity';
 
 const exactIdentity = value => typeof value === 'string' && value.length > 0 && value === value.trim();
+const previewKey = (profile, id) => JSON.stringify([profile, id]);
 
 function destinationTitle(row, owner, profile) {
   if (!row || (row.session_id || row.id) !== owner ||
@@ -55,12 +56,13 @@ function destinationTitle(row, owner, profile) {
 
 function resumeOwner(result, target, profile, knownOwner, priorOwner) {
   const parts = [result, result?.info];
+  const profiles = parts.flatMap(part => part ? ['profile', 'profile_name'].filter(key => Object.hasOwn(part, key)).map(key => part[key]) : []);
+  if (profiles.some(name => !exactIdentity(name) || (profile && name !== profile) || name !== profiles[0])) return null;
   const explicit = parts.flatMap(part => part && Object.hasOwn(part, 'stored_session_id') ? [part.stored_session_id] : []);
   if (explicit.length) {
     if (!exactIdentity(result?.session_id) || explicit.some(id => !exactIdentity(id) || id !== explicit[0])) return null;
     return explicit[0];
   }
-  const profiles = parts.flatMap(part => part ? ['profile', 'profile_name'].filter(key => Object.hasOwn(part, key)).map(key => part[key]) : []);
   if (!exactIdentity(result?.session_id) || !exactIdentity(result?.session_key) || !exactIdentity(result?.resumed) ||
       result.session_key !== target || result.resumed !== target ||
       (knownOwner && knownOwner !== target) || (priorOwner && priorOwner !== target) ||
@@ -101,6 +103,8 @@ export function useHermesChat() {
   const previewRequestRef = useRef(null);
   const previewScopeRef = useRef(null);
   const previewMemoryRef = useRef(new Map());
+  const verifiedRostersRef = useRef(new Map());
+  const verifiedProfilesRef = useRef(new Map());
   const reconnectOriginRef = useRef(null);
   const busyCanonicalScopeRef = useRef(null);
   const canonicalRefreshDriverRef = useRef(null);
@@ -141,7 +145,6 @@ export function useHermesChat() {
   const profile = runtime.descriptor.profile || '';
   useEffect(() => () => {
     previewRequestRef.current?.abort();
-    previewMemoryRef.current.clear();
     readingTokenRef.current = null;
   }, [runtime]);
   const liveAliasesRef = useRef({});
@@ -170,6 +173,8 @@ export function useHermesChat() {
   // message can never land in the session being left.
   const switchingRef = useRef(false);
   const manualIntentRef = useRef({ generation: 0, pending: false });
+  const profileTargetRef = useRef(null);
+  const [profileTargetVersion, setProfileTargetVersion] = useState(0);
   const pendingSelectionRef = useRef([]);
   const [selectionRetry, setSelectionRetry] = useState(null);
   const unverifiedOwnerRef = useRef(false);
@@ -242,7 +247,7 @@ export function useHermesChat() {
     return { ...busyViewRef.current, profileGen: profileGenRef.current,
       sessionGen: sessionGenRef.current, liveSessionId: current.liveSessionId,
       storedSessionId: current.storedSessionId, switching: switchingRef.current,
-      blocked: !canonicalAliveRef.current || sendLockRef.current || modelsApiRef.current?.switching !== false,
+      blocked: profileAuthorizationDenied(busyViewRef.current.profile) || !canonicalAliveRef.current || sendLockRef.current || modelsApiRef.current?.switching !== false,
       state: current };
   }, []);
   if (!canonicalRefreshDriverRef.current) {
@@ -253,6 +258,7 @@ export function useHermesChat() {
         pendingCanonicalCommitRef.current = metadata;
         dispatch(metadata.action);
       },
+      onAuthorizationFailure: denyProfileAuthorization,
       onDeferred: () => {
         if (canonicalAliveRef.current) setCommandNotice('Reopen the chat and check its history before sending again.');
       },
@@ -273,15 +279,118 @@ export function useHermesChat() {
     return [current.liveSessionId, current.storedSessionId, ...pendingSelectionRef.current];
   }, []);
 
+  const profilesApi = useHermesProfiles({ runtime, ready: state.connectionState === 'open' });
+  const rosterRowsRef = useRef(new Map());
+  const deletionGenerationsRef = useRef(new Map());
+  const deletionScopeRef = useRef(null);
+  const getDeletionGeneration = useCallback(owner => deletionGenerationsRef.current.get(owner) || 0, []);
+
+  const invalidateProfileSession = useCallback((owner, id) => {
+    previewMemoryRef.current.delete(previewKey(owner, id));
+    verifiedRostersRef.current.get(owner)?.delete(id);
+  }, []);
+
+  const onSessionDeleted = useCallback((owner, id) => {
+    deletionGenerationsRef.current.set(owner, getDeletionGeneration(owner) + 1);
+    invalidateProfileSession(owner, id);
+    const rows = rosterRowsRef.current.get(owner);
+    if (rows) rosterRowsRef.current.set(owner, rows.filter(row => row?.id !== id && row?.session_id !== id));
+    draftMemoryRef.current.write(owner, id, '');
+    Promise.resolve().then(() => deleteTranscript(cacheStore(), id, owner)).catch(() => {});
+    const target = profileTargetRef.current;
+    if (target?.profile === owner && target.storedId === id) {
+      profileTargetRef.current = null;
+      manualIntentRef.current.generation += 1;
+      manualIntentRef.current.pending = false;
+    }
+    if (busyViewRef.current.profile !== owner) return;
+    sessionTransitions.invalidateSnapshot(id);
+    const current = stateRef.current;
+    const origin = reconnectOriginRef.current;
+    const matches = value => value?.storedSessionId === id || value?.liveSessionId === id;
+    if (deletionScopeRef.current?.profile === owner) deletionScopeRef.current.ids.add(id);
+    if (switchingRef.current && matches(origin) && !pendingSelectionRef.current.includes(id) && !matches(current)) {
+      reconnectOriginRef.current = null;
+      invalidateAttachmentOwner();
+      return;
+    }
+    if (!matches(current) && !(switchingRef.current && pendingSelectionRef.current.includes(id))) return;
+    reconnectOriginRef.current = null;
+    pendingSelectionRef.current = [];
+    previewRequestRef.current?.abort();
+    setTranscriptPreview(null);
+    setLatestPreview(null);
+    setSelectedSessionId(null);
+    setSelectionRetry(null);
+    invalidateReading();
+    invalidateAttachmentOwner();
+    hydrationRef.current = null;
+    rebindRequiredRef.current = false;
+    setRebindRequired(false);
+    sessionTransitions.resetForProfile();
+    dispatch({ type: 'reset.session' });
+    setDraft(draftMemoryRef.current.read(owner, 'new'));
+  }, [cacheStore, getDeletionGeneration, invalidateAttachmentOwner, invalidateProfileSession, invalidateReading, sessionTransitions, setSelectionRetry]);
+
   const canPrefetch = useCallback(() => stateRef.current.connectionState === 'open', []);
-  const rememberPreview = useCallback((id, messages, title, ownerRuntime, ownerProfile) => {
-    if (!ownerProfile || busyViewRef.current.runtime !== ownerRuntime || busyViewRef.current.profile !== ownerProfile) return;
-    const snapshot = projectPreviewExchange(messages);
+  const rememberPreview = useCallback((id, messages, title, ownerRuntime, ownerProfile, servingProfile) => {
+    if (busyViewRef.current.runtime !== ownerRuntime || busyViewRef.current.profile !== ownerProfile ||
+        !verifiedProfilesRef.current.has(ownerProfile) ||
+        (servingProfile && servingProfile !== verifiedProfilesRef.current.get(ownerProfile)) ||
+        !verifiedRostersRef.current.get(ownerProfile)?.has(id)) return;
+    const snapshot = normalizeHistoryMessages(messages).filter(row => (row.role === 'user' || row.role === 'assistant') &&
+      typeof row.content === 'string' && !row.provisional).slice(-50)
+      .map(({ id: rowId, role, content }) => ({ id: rowId, role, content: content.replace(/data:[^\s)]+/gi, '[media]').slice(0, 20000) }));
+    while (snapshot.length && new TextEncoder().encode(JSON.stringify(snapshot)).length > 262144) snapshot.shift();
     if (!snapshot.length) return;
-    previewMemoryRef.current.delete(id);
-    previewMemoryRef.current.set(id, { messages: snapshot, title, runtime: ownerRuntime, profile: ownerProfile, owner: id, at: Date.now() });
+    const key = previewKey(ownerProfile, id);
+    previewMemoryRef.current.delete(key);
+    previewMemoryRef.current.set(key, { messages: snapshot, title, runtime: ownerRuntime, profile: ownerProfile, owner: id, at: Date.now() });
     if (previewMemoryRef.current.size > 8) previewMemoryRef.current.delete(previewMemoryRef.current.keys().next().value);
   }, []);
+  const onAuthenticatedRoster = useCallback((ownerProfile, rows) => {
+    rosterRowsRef.current.set(ownerProfile, rows);
+    const ids = new Set(rows.filter(row => row && exactIdentity(row.session_id || row.id) &&
+      (!row.session_id || !row.id || row.session_id === row.id) &&
+      ['profile', 'profile_name'].every(key => !Object.hasOwn(row, key) || row[key] === ownerProfile || (verifiedProfilesRef.current.has(ownerProfile) && row[key] === verifiedProfilesRef.current.get(ownerProfile))))
+      .map(row => row.session_id || row.id));
+    verifiedRostersRef.current.set(ownerProfile, ids);
+    for (const [key, entry] of previewMemoryRef.current) {
+      if (entry.profile === ownerProfile && !ids.has(entry.owner)) previewMemoryRef.current.delete(key);
+    }
+  }, []);
+
+  useEffect(() => {
+    verifiedProfilesRef.current = profilesApi.error ? new Map() : new Map(profilesApi.profiles.filter(row => typeof row.name === 'string' && row.name.trim()).map(row => [row.isDefault ? '' : row.name, row.name]));
+    for (const [owner, rows] of rosterRowsRef.current) onAuthenticatedRoster(owner, rows);
+  }, [profilesApi.profiles, profilesApi.error, onAuthenticatedRoster]);
+
+  useEffect(() => subscribeAuthorizationDenial((deniedProfile) => {
+    for (const [key, entry] of previewMemoryRef.current) {
+      if (entry.profile === deniedProfile) previewMemoryRef.current.delete(key);
+    }
+    for (const key of verifiedRostersRef.current.keys()) {
+      if (key === deniedProfile) verifiedRostersRef.current.delete(key);
+    }
+    for (const key of rosterRowsRef.current.keys()) {
+      if (key === deniedProfile) rosterRowsRef.current.delete(key);
+    }
+    if (busyViewRef.current.profile !== deniedProfile) return;
+    canonicalEpochRef.current += 1;
+    pendingCanonicalCommitRef.current = null;
+    busyCanonicalScopeRef.current = null;
+    previewRequestRef.current?.abort();
+    invalidateReading();
+    setLatestPreview(null);
+    setTranscriptPreview(null);
+    setSelectedSessionId(null);
+    if (pendingSelectionRef.current[0]) setSelectionRetry(pendingSelectionRef.current[0]);
+    invalidateAttachmentOwner();
+    unverifiedOwnerRef.current = true;
+    setUnverifiedOwner(true);
+    setDraft('');
+    dispatch({ type: 'reset.session' });
+  }), [invalidateReading, invalidateAttachmentOwner]);
 
   const sessionsApi = useHermesSessions({
     runtime,
@@ -290,6 +399,9 @@ export function useHermesChat() {
     getActiveSessionIds,
     canPrefetch,
     onPrefetchSnapshot: rememberPreview,
+    onAuthenticatedRoster,
+    onSessionDeleted,
+    getDeletionGeneration,
   });
   const waitForPrefetchWrite = sessionsApi.waitForPrefetchWrite;
 
@@ -319,7 +431,6 @@ export function useHermesChat() {
       previewRequestRef.current?.abort();
       setLatestPreview(null);
       invalidateReading();
-      previewMemoryRef.current.clear();
       transportGenerationRef.current += 1;
       hydrationRef.current = null;
     }
@@ -337,6 +448,7 @@ export function useHermesChat() {
       if (scope && (/^(message|tool|session|subagent|thinking|reasoning|approval|clarify|sudo|secret)\./.test(event?.type || '') || event?.type === 'error')) {
         if (!event.session_id || event.session_id !== scope.priorLiveId || event.session_id === scope.owner) {
           scope.invalid = true;
+          if (event.session_id && event.session_id === scope.owner) setTranscriptPreview(null);
           setLatestPreview(null);
           invalidateReading();
         }
@@ -391,7 +503,17 @@ export function useHermesChat() {
       if (event?.type === 'message.complete' && event.session_id &&
           event.session_id === stateRef.current.liveSessionId &&
           busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile) {
+        previewMemoryRef.current.delete(previewKey(profile, stateRef.current.storedSessionId));
         setCanonicalRefreshSignal((value) => value + 1);
+        const marker = busyCanonicalScopeRef.current;
+        const sameOwner = marker && marker.runtime === runtime && marker.profile === profile &&
+          marker.profileGen === profileGenRef.current && marker.sessionGen === sessionGenRef.current &&
+          marker.liveId === event.session_id && (marker.storedId === null || marker.storedId === stateRef.current.storedSessionId);
+        if (!sameOwner && !profileAuthorizationDenied(profile) && !unverifiedOwnerRef.current && stateRef.current.storedSessionId) {
+          busyCanonicalScopeRef.current = { runtime, profile, profileGen: profileGenRef.current,
+            sessionGen: sessionGenRef.current, liveId: event.session_id, storedId: stateRef.current.storedSessionId,
+            trackLaterTurns: false };
+        }
       }
       const submission = submissionEvidenceRef.current;
       if (submission && submission.runtime === runtime && busyViewRef.current.runtime === runtime &&
@@ -417,13 +539,20 @@ export function useHermesChat() {
         };
         transcriptWriteTimer.current = setTimeout(() => {
           transcriptWriteTimer.current = null;
-          flushCompletedTranscript(scope, getCanonicalView(), cacheStore).catch(() => {
+          const view = getCanonicalView();
+          flushCompletedTranscript(scope, view, cacheStore).then(() => {
+            if (canonicalScopeMatches(scope, getCanonicalView()) && canonicalRefreshEligible(view) &&
+                view.state.canonicalRefreshReceipt?.mode !== 'cache-only' && view.state.messages.length &&
+                view.state.messages.every(row => !row.provisional && Number.isSafeInteger(row.id) && row.id > 0)) {
+              rememberPreview(scope.storedSessionId, view.state.messages, view.state.title, runtime, profile);
+            }
+          }).catch(() => {
             // The transcript cache is best effort. Reopening fetches saved history.
           });
         }, 2000);
       }
     },
-    [cacheStore, getCanonicalView, profile, runtime, setCatalogRevision, setCanonicalRefreshSignal, invalidateReading],
+    [cacheStore, getCanonicalView, profile, runtime, setCatalogRevision, setCanonicalRefreshSignal, invalidateReading, rememberPreview],
   );
 
   const getSessionSnapshot = useCallback(
@@ -469,6 +598,10 @@ export function useHermesChat() {
   } = sessionsApi;
 
   const createSession = useCallback(async ({ preserveAttachmentOwner = false } = {}) => {
+    if (profileAuthorizationDenied(profile)) {
+      setCommandNotice('Reopen a chat and verify its history before starting a new chat.');
+      return null;
+    }
     const intent = ++manualIntentRef.current.generation;
     manualIntentRef.current.pending = true;
     setSelectionRetry(null);
@@ -555,6 +688,7 @@ export function useHermesChat() {
     }
   }, [
     sessionTransitions,
+    profile,
     invalidateReading,
     invalidateAttachmentOwner,
     ensureConnected,
@@ -654,6 +788,10 @@ export function useHermesChat() {
         setSelectionRetry(null);
       }
       pendingSelectionRef.current = [sessionId];
+      const deletionScope = { profile, ids: new Set() };
+      deletionScopeRef.current = deletionScope;
+      const authorizationEpoch = profileAuthorizationEpoch(profile);
+      const deniedAtStart = profileAuthorizationDenied(profile);
       const view = stateRef.current;
       const prior = reconnect && view.switching && reconnectOriginRef.current
         ? reconnectOriginRef.current : view;
@@ -677,16 +815,18 @@ export function useHermesChat() {
       let previewDenied = false;
       let freshPreview = null;
       const token = { runtime, profile, generation: transition.generation, transport: previewTransport, owner: sessionId };
-      const previewCurrent = () => !previewFinished && !controller.signal.aborted && transition.isCurrent() &&
+      const previewCurrent = () => profileAuthorizationEpoch(profile) === authorizationEpoch && !previewFinished && !controller.signal.aborted && transition.isCurrent() &&
         busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile &&
         transportGenerationRef.current === previewTransport && !previewScope.invalid && !hydrationRef.current?.previewInvalid;
-      if (!reconnect && !afterDisconnect && typeof runtime.sessions.getLatestMessages === 'function') {
-        const entry = profile && !unverifiedOwnerRef.current && previewMemoryRef.current.get(sessionId);
-        if (entry && entry.runtime === runtime && Date.now() - entry.at < 15000) {
-          readingTokenRef.current = token;
-          setReadingToken(token);
-          setLatestPreview({ ...entry, generation: transition.generation, transport: previewTransport });
-        }
+      const entry = !deniedAtStart && !reconnect && !afterDisconnect && !unverifiedOwnerRef.current &&
+        verifiedProfilesRef.current.has(profile) && verifiedRostersRef.current.get(profile)?.has(sessionId) &&
+        previewMemoryRef.current.get(previewKey(profile, sessionId));
+      if (entry && entry.runtime === runtime && entry.owner === sessionId) {
+        previewMemoryRef.current.delete(previewKey(profile, sessionId));
+        previewMemoryRef.current.set(previewKey(profile, sessionId), entry);
+        setTranscriptPreview({ ...entry, generation: transition.generation, transport: previewTransport, tools: [] });
+      }
+      if (!deniedAtStart && !reconnect && !afterDisconnect && typeof runtime.sessions.getLatestMessages === 'function') {
         Promise.resolve().then(async () => {
           const messages = await fetchPreviewExchange({ sessionId, profile, signal: controller.signal,
             fetchMessages: runtime.sessions.getLatestMessages, isCurrent: previewCurrent });
@@ -696,13 +836,13 @@ export function useHermesChat() {
           setReadingToken(token);
           setLatestPreview({ messages, runtime, profile, owner: sessionId, generation: transition.generation, transport: previewTransport });
         }).catch(error => {
-          if (!transition.isCurrent() || controller.signal.aborted || transportGenerationRef.current !== previewTransport) return;
-          previewMemoryRef.current.delete(sessionId);
+          if (previewFinished || controller.signal.aborted || !transition.isCurrent() ||
+              profileAuthorizationEpoch(profile) !== authorizationEpoch || busyViewRef.current.runtime !== runtime ||
+              busyViewRef.current.profile !== profile || transportGenerationRef.current !== previewTransport) return;
           setLatestPreview(null);
-          setTranscriptPreview(null);
           if (/^(401|403):/.test(String(error?.message || ''))) {
-            previewMemoryRef.current.clear();
             previewDenied = true;
+            denyProfileAuthorization(profile);
             invalidateReading();
           }
         });
@@ -715,7 +855,7 @@ export function useHermesChat() {
       let hydration = null;
       let restored = false;
       let resumeIssued = false;
-      const isCurrent = () => transitionCurrent() && (!hydration ||
+      const isCurrent = () => profileAuthorizationEpoch(profile) === authorizationEpoch && transitionCurrent() && (!hydration ||
         (hydrationRef.current === hydration && hydration.transport === transportGenerationRef.current &&
          busyViewRef.current.runtime === runtime && busyViewRef.current.profile === profile));
       const openedAt = Date.now();
@@ -737,14 +877,22 @@ export function useHermesChat() {
         // the REST latest-descendant endpoint does not filter — resuming one of
         // those renders the sub-agent's internal transcript and poisons the
         // parent's transcript cache via aliasing.
+        const authorizedLookup = fn => async (...args) => {
+          try { return await fn(...args); }
+          catch (error) {
+            if (isCurrent() && /^(401|403):/.test(String(error?.message || ''))) denyProfileAuthorization(profile);
+            throw error;
+          }
+        };
         const targetId = await resolveResumeTarget(sessionId, {
-          getLatestDescendant: runtime.sessions.getLatestDescendant,
-          getSession: runtime.sessions.get,
+          getLatestDescendant: authorizedLookup(runtime.sessions.getLatestDescendant),
+          getSession: authorizedLookup(runtime.sessions.get),
         });
         if (!isCurrent()) return null;
+        if (deletionScope.ids.has(targetId)) throw new Error('Session was deleted');
         if (previewDenied) throw new Error('Session authorization failed');
         pendingSelectionRef.current = [sessionId, targetId];
-        if (targetId !== sessionId) { controller.abort(); setLatestPreview(null); setSelectedSessionId(null); invalidateReading(); }
+        if (targetId !== sessionId) { controller.abort(); setTranscriptPreview(null); setLatestPreview(null); setSelectedSessionId(null); invalidateReading(); }
 
         // Bind the live session via WS. The RPC history projection lacks DB ids,
         // so we ignore result.messages here and fetch authoritative REST rows.
@@ -757,8 +905,9 @@ export function useHermesChat() {
         reboundLiveId = liveSessionId;
         const storedSessionId = resumeOwner(result, targetId, profile, liveAliasesRef.current[liveSessionId],
           prior.liveSessionId === liveSessionId && prior.storedSessionId);
+        if (deletionScope.ids.has(liveSessionId) || deletionScope.ids.has(storedSessionId)) throw new Error('Session was deleted');
         const verified = Boolean(storedSessionId);
-        if (storedSessionId !== sessionId) { controller.abort(); setLatestPreview(null); setSelectedSessionId(null); invalidateReading(); }
+        if (storedSessionId !== sessionId) { invalidateProfileSession(profile, sessionId); controller.abort(); setTranscriptPreview(null); setLatestPreview(null); setSelectedSessionId(null); invalidateReading(); }
         hydration.liveId = liveSessionId;
         hydration.owner = storedSessionId;
         sameBinding = Boolean(verified && prior.storedSessionId && prior.storedSessionId === storedSessionId && !unverifiedOwnerRef.current);
@@ -771,8 +920,8 @@ export function useHermesChat() {
           setDraft(verified ? readViewDraft(storedSessionId) : '');
           setCommandNotice(verified ? 'Attachments from the previous chat were detached. Reattach them if needed.' : 'Session identity could not be verified. Retry opening it or start a new chat; reattach files if needed.');
         }
-        unverifiedOwnerRef.current = !verified;
-        setUnverifiedOwner(!verified);
+        unverifiedOwnerRef.current = !verified || deniedAtStart;
+        setUnverifiedOwner(!verified || deniedAtStart);
         if (!verified) {
           setSelectedSessionId(null);
           invalidateReading();
@@ -782,8 +931,11 @@ export function useHermesChat() {
         }
         // Both reads belong to the verified owner and can run concurrently.
         pendingSelectionRef.current = [sessionId, targetId, liveSessionId, storedSessionId];
-        const cacheRead = waitForPrefetchWrite(storedSessionId).then(() => readTranscript(cacheStore(), storedSessionId, profile));
-        const rowRead = Promise.resolve().then(() => runtime.sessions.get(storedSessionId)).catch(() => null);
+        const cacheRead = deniedAtStart ? Promise.resolve(null) : waitForPrefetchWrite(storedSessionId).then(() => readTranscript(cacheStore(), storedSessionId, profile));
+        const rowRead = Promise.resolve().then(() => runtime.sessions.get(storedSessionId)).catch(error => {
+          if (isCurrent() && /^(401|403):/.test(String(error?.message || ''))) denyProfileAuthorization(profile);
+          return null;
+        });
         const alternateResume = !Object.hasOwn(result, 'stored_session_id') &&
           !(result.info && Object.hasOwn(result.info, 'stored_session_id'));
         let title = result.info?.title || result.title || (alternateResume &&
@@ -821,6 +973,15 @@ export function useHermesChat() {
         if (sameBinding && submissionEvidenceRef.current?.runtime === runtime)
           submissionEvidenceRef.current.sessionId = liveSessionId;
 
+        const hot = previewMemoryRef.current.get(previewKey(profile, storedSessionId));
+        if (!deniedAtStart && hot && hot.runtime === runtime && hot.owner === storedSessionId &&
+            verifiedProfilesRef.current.has(profile) && verifiedRostersRef.current.get(profile)?.has(storedSessionId) &&
+            hydration.count <= 128 && !hydration.previewInvalid && hydration.lastSequence === hydration.startSequence) {
+          const messages = normalizeHistoryMessages(hot.messages);
+          setTranscriptPreview({ runtime, profile, generation: transition.generation,
+            transport: hydration.transport, owner: storedSessionId, messages,
+            tools: toolsFromNormalizedHistory(messages), title: title || hot.title || '' });
+        }
         cached = await cacheRead;
         if (!isCurrent()) return null;
         if (previewDenied) throw new Error('Session authorization failed');
@@ -868,7 +1029,7 @@ export function useHermesChat() {
           sessionRow,
           storedSessionId,
           profile,
-          rpcMessages: result.messages,
+          rpcMessages: deniedAtStart ? undefined : result.messages,
           isCurrent,
           fetchMessages: runtime.sessions.getMessages,
           identity,
@@ -891,7 +1052,7 @@ export function useHermesChat() {
               cached: null, sessionRow: null, storedSessionId: hydration.owner, profile,
               isCurrent, fetchMessages: runtime.sessions.getMessages, identity,
             });
-          } catch (error) { if (error?.code === 'HERMES_TRANSCRIPT_IDENTITY') throw error; /* Keep the first result and surface uncertainty. */ }
+          } catch (error) { if (error?.code === 'HERMES_TRANSCRIPT_IDENTITY' || /^(401|403):/.test(String(error?.message || ''))) throw error; /* Keep the first result and surface uncertainty. */ }
           if (!isCurrent()) return null;
           if (previewDenied) throw new Error('Session authorization failed');
         }
@@ -918,14 +1079,16 @@ export function useHermesChat() {
         }
 
         const { messages, cursor, mode: syncMode } = reconciliation;
+        if (deniedAtStart && syncMode === 'replace' && identity.servingProfile) {
+          clearProfileAuthorizationDenial(profile);
+          unverifiedOwnerRef.current = false;
+          setUnverifiedOwner(false);
+        }
 
-        if (profile && identity.servingProfile === profile && hydration.lastSequence === hydration.startSequence && !hydration.previewInvalid) {
-          const snapshot = projectPreviewExchange(messages);
-          if (snapshot.length) {
-            previewMemoryRef.current.delete(storedSessionId);
-            previewMemoryRef.current.set(storedSessionId, { messages: snapshot, runtime, profile, owner: storedSessionId, at: Date.now() });
-            if (previewMemoryRef.current.size > 8) previewMemoryRef.current.delete(previewMemoryRef.current.keys().next().value);
-          }
+        if (verifiedProfilesRef.current.has(profile) &&
+            (identity.servingProfile === verifiedProfilesRef.current.get(profile) || (syncMode === 'skip' && !identity.servingProfile && reconciliation.cacheValidated)) &&
+            hydration.lastSequence === hydration.startSequence && !hydration.previewInvalid) {
+          rememberPreview(storedSessionId, messages, title, runtime, profile);
         }
 
         dispatch({
@@ -978,13 +1141,15 @@ export function useHermesChat() {
         }).catch(() => {});
         return result;
       } catch (error) {
+        if (isCurrent() && error?.code === 'HERMES_TRANSCRIPT_IDENTITY') invalidateProfileSession(profile, sessionId);
+        if (isCurrent() && /^(401|403):/.test(String(error?.message || ''))) denyProfileAuthorization(profile);
         if (!transitionCurrent()) return null;
         if (!reconnect && manualIntentRef.current.generation === intent) setSelectionRetry(sessionId);
         setSelectedSessionId(null);
         invalidateReading();
         setTranscriptPreview(null);
         transition.restore(`Could not open session — ${error?.message || error}`, {
-          unsafe: resumeIssued || unverifiedOwnerRef.current,
+          unsafe: resumeIssued || unverifiedOwnerRef.current || profileAuthorizationDenied(profile) || deletionScope.ids.has(prior.storedSessionId) || deletionScope.ids.has(prior.liveSessionId),
         });
         restored = true;
         throw error;
@@ -995,6 +1160,7 @@ export function useHermesChat() {
         controller.abort();
         if (previewRequestRef.current === controller) previewRequestRef.current = null;
         if (previewScopeRef.current === previewScope) previewScopeRef.current = null;
+        if (deletionScopeRef.current === deletionScope) deletionScopeRef.current = null;
         setLatestPreview(current => current?.generation === transition.generation ? null : current);
         const current = isCurrent();
         if (!restored && transitionCurrent() && hydration && !hydration.bound && !current) {
@@ -1006,7 +1172,7 @@ export function useHermesChat() {
         if (hydrationRef.current === hydration) hydrationRef.current = null;
         transition.finish();
         finishRebind?.(sameBinding && current, reboundLiveId);
-        if (restored && !resumeIssued && rebindRequiredRef.current && prior.storedSessionId &&
+        if (restored && !resumeIssued && rebindRequiredRef.current && prior.storedSessionId && !deletionScope.ids.has(prior.storedSessionId) &&
             runtime.connectionState === 'open' && transitionCurrent()) {
           Promise.resolve().then(() => {
             if (transitionCurrent() && rebindRequiredRef.current) return resumeSessionRef.current?.(prior.storedSessionId, { reconnect: true });
@@ -1017,6 +1183,7 @@ export function useHermesChat() {
     [
       cacheStore,
       sessionTransitions,
+      invalidateProfileSession,
       invalidateReading,
       invalidateAttachmentOwner,
       dispatchPendingPrompts,
@@ -1026,6 +1193,7 @@ export function useHermesChat() {
       runtime,
       sessionsApi.sessions,
       waitForPrefetchWrite,
+      rememberPreview,
       setPendingModel,
       setDraftReasoning,
     ],
@@ -1045,7 +1213,7 @@ export function useHermesChat() {
 
   const sendMessage = useCallback(
     async (text, attachments = []) => {
-      if (unverifiedOwnerRef.current || rebindRequiredRef.current || sendLockRef.current || switchingRef.current || reasoningLockRef.current) throw new Error('A submission or session switch is already in progress');
+      if (profileAuthorizationDenied(profile) || unverifiedOwnerRef.current || rebindRequiredRef.current || sendLockRef.current || switchingRef.current || reasoningLockRef.current) throw new Error('A submission or session switch is already in progress');
       const parsed = parseChatInput(text, commandCatalog);
       if (parsed.kind === 'message' && !parsed.text && !attachments.length) return;
       sendLockRef.current = true;
@@ -1297,7 +1465,8 @@ export function useHermesChat() {
           throw new Error('Hermes is busy with another request');
         }
 
-        const isCurrent = () => profileGeneration === profileGenRef.current &&
+        const voiceAuthorizationEpoch = profileAuthorizationEpoch(profile);
+        const isCurrent = () => profileAuthorizationEpoch(profile) === voiceAuthorizationEpoch && !profileAuthorizationDenied(profile) && profileGeneration === profileGenRef.current &&
           generation === sessionGenRef.current &&
           (!options.isCurrent || options.isCurrent()) && !switchingRef.current;
         const fetchSnapshot = async (currentCheck) => {
@@ -1309,6 +1478,7 @@ export function useHermesChat() {
                 profile,
                 fetchMessages: runtime.sessions.getMessages,
                 isCurrent: currentCheck,
+                onAuthorizationFailure: denyProfileAuthorization,
                 maxPages: 8,
                 maxRows: 4000,
               }),
@@ -1540,30 +1710,9 @@ export function useHermesChat() {
   const removeSession = useCallback(
     async (sessionId) => {
       if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
-      previewMemoryRef.current.delete(sessionId);
       await removeSessionFromList(sessionId);
-      draftMemoryRef.current.write(profile, sessionId, '');
-      if (busyViewRef.current.runtime !== runtime || busyViewRef.current.profile !== profile) return;
-      if (
-        (!switchingRef.current || pendingSelectionRef.current.includes(sessionId)) &&
-        (
-        stateRef.current.storedSessionId === sessionId ||
-        stateRef.current.liveSessionId === sessionId
-        )
-      ) {
-        setSelectedSessionId(null);
-        setSelectionRetry(null);
-        invalidateReading();
-        invalidateAttachmentOwner();
-        hydrationRef.current = null;
-        sessionGenRef.current += 1;
-        switchingRef.current = false;
-        dispatchReadiness({ type: 'reset' });
-        dispatch({ type: 'reset.session' });
-        setDraft(readViewDraft('new'));
-      }
     },
-    [removeSessionFromList, invalidateAttachmentOwner, invalidateReading, runtime, profile],
+    [removeSessionFromList, runtime, profile],
   );
 
   const updateDraft = useCallback((value) => {
@@ -1650,17 +1799,22 @@ export function useHermesChat() {
   // events can land), then let the connection effect reconnect and reopen the
   // new profile's most recent session.
   const selectProfile = useCallback(
-    (name) => {
+    (name, storedId = null, create = false) => {
       const next = name || '';
-      if (next === profileName) return;
+      if (next === profileName && !profileTargetRef.current) {
+        if (storedId) void resumeSessionRef.current?.(storedId).catch(() => {});
+        else if (create) void createSession().catch(() => {});
+        return;
+      }
       profileGenRef.current += 1;
       manualIntentRef.current.generation += 1;
-      manualIntentRef.current.pending = false;
+      manualIntentRef.current.pending = Boolean(storedId || create);
+      profileTargetRef.current = storedId || create ? { profile: next, storedId, create, generation: manualIntentRef.current.generation } : null;
+      setProfileTargetVersion(value => value + 1);
       pendingSelectionRef.current = [];
       setSelectionRetry(null);
       invalidateReading();
       previewRequestRef.current?.abort();
-      previewMemoryRef.current.clear();
       setLatestPreview(null);
       setSelectedSessionId(null);
       unverifiedOwnerRef.current = false;
@@ -1681,13 +1835,17 @@ export function useHermesChat() {
       setProfileName(next);
       savePanelState({ ...loadPanelState(), hermesProfile: next });
     },
-    [profileName, sessionTransitions, setPendingModel, setProfileName, invalidateAttachmentOwner, invalidateReading, setDraftReasoning, setReasoningError, setUnverifiedOwner, setSelectionRetry],
+    [profileName, createSession, sessionTransitions, setProfileTargetVersion, setPendingModel, setProfileName, invalidateAttachmentOwner, invalidateReading, setDraftReasoning, setReasoningError, setUnverifiedOwner, setSelectionRetry],
   );
 
-  const profilesApi = useHermesProfiles({
-    runtime,
-    ready: state.connectionState === 'open',
-  });
+  useEffect(() => {
+    const target = profileTargetRef.current;
+    if (!target || target.profile !== profile || target.generation !== manualIntentRef.current.generation) return;
+    profileTargetRef.current = null;
+    if (target.create) void createSession().catch(() => {});
+    else void resumeSessionRef.current?.(target.storedId).catch(() => {});
+  }, [profile, runtime, createSession, profileTargetVersion]);
+
 
   const getModelSwitchGeneration = useCallback(() => sessionGenRef.current, []);
   const applyModelSelection = useCallback((sessionId, model, provider) => {
@@ -1751,7 +1909,7 @@ export function useHermesChat() {
     return canonicalRefreshEligible({ runtime, profile, profileGen: profileGenRef.current,
       sessionGen: sessionGenRef.current, liveSessionId: state.liveSessionId,
       storedSessionId: state.storedSessionId, switching: switchingRef.current,
-      blocked: sendLockRef.current || busySubmitting || modelsApi.switching !== false, state });
+      blocked: profileAuthorizationDenied(profile) || sendLockRef.current || busySubmitting || modelsApi.switching !== false, state });
   }, [runtime, profile, state, busySubmitting, modelsApi.switching]);
 
   useEffect(() => {
@@ -1768,6 +1926,9 @@ export function useHermesChat() {
     const stillCurrent = () => canonicalAliveRef.current && canonicalEpochRef.current === epoch &&
       pendingCanonicalCommitRef.current === pending &&
       canonicalCommitMatches(pending, stateRef.current.canonicalRefreshReceipt, getCanonicalView(), busyCanonicalScopeRef.current);
+    if (verifiedProfilesRef.current.has(pending.scope.profile) && pending.snapshot.profile === verifiedProfilesRef.current.get(pending.scope.profile)) {
+      rememberPreview(pending.scope.storedSessionId, pending.snapshot.messages, view.state.title, pending.scope.runtime, pending.scope.profile);
+    }
     writeTranscript(cacheStore(), pending.scope.storedSessionId, {
       messages: pending.snapshot.messages, title: view.state.title,
     }, { profile: pending.scope.profile }).then(() => {
@@ -1777,7 +1938,7 @@ export function useHermesChat() {
     }).catch(() => {
       if (stillCurrent()) setCommandNotice('Reopen the chat and check its history before sending again.');
     });
-  }, [state.canonicalRefreshReceipt, canonicalEligible, getCanonicalView, cacheStore]);
+  }, [state.canonicalRefreshReceipt, canonicalEligible, getCanonicalView, cacheStore, rememberPreview]);
 
   return {
     state,
@@ -1793,11 +1954,12 @@ export function useHermesChat() {
       !unverifiedOwnerRef.current ? latestPreview.messages.at(-1) : null,
     transcriptPreview: transcriptPreview && transcriptPreview.runtime === runtime &&
       transcriptPreview.profile === profile && transcriptPreview.generation === sessionGenRef.current &&
-      transcriptPreview.transport === transportGenerationRef.current && state.storedSessionId === transcriptPreview.owner
+      transcriptPreview.transport === transportGenerationRef.current && !unverifiedOwnerRef.current &&
+      (state.storedSessionId === transcriptPreview.owner || (switchingRef.current && pendingSelectionRef.current[0] === transcriptPreview.owner))
       ? transcriptPreview : null,
     nativeActivity,
     attachmentOwner,
-    unverifiedOwner: unverifiedOwner || rebindRequired,
+    unverifiedOwner: profileAuthorizationDenied(profile) || unverifiedOwner || rebindRequired,
     attachmentIsCurrent: (owner) => owner === attachmentOwnerRef.current && !switchingRef.current && !unverifiedOwnerRef.current && !rebindRequiredRef.current,
     attachmentStillOwned: (owner) => owner === attachmentOwnerRef.current,
     sessionSwitching: switchOwner !== null,
@@ -1830,9 +1992,14 @@ export function useHermesChat() {
     removeSession,
     runtime,
     profile,
+    invalidateProfileSession,
+    onSessionDeleted,
+    getDeletionGeneration,
     profiles: profilesApi.profiles,
     profilesLoading: profilesApi.loading,
     selectProfile,
+    sidebarRuntime: getRuntime,
+    sidebarCacheStore: cacheStore,
     pendingModel,
     models: modelsApi.models,
     currentModel: modelsApi.currentModel,

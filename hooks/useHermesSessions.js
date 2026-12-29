@@ -2,9 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  readSessionList,
   readTranscript,
-  writeSessionList,
 } from '@/lib/cache/hermesCache';
 import {
   prefetchTranscript,
@@ -12,6 +10,36 @@ import {
   transcriptNeedsPrefetch,
   PREFETCH_DELAY_MS,
 } from '@/lib/hermes/transcriptPrefetch';
+
+// Shared across all session hooks in this module instance.
+const authorizationEpochs = new Map();
+const authorizationListeners = new Set();
+const deletionListeners = new Set();
+const deniedProfiles = new Set();
+const authorizationKey = profile => profile ?? '';
+export const profileAuthorizationDenied = profile => deniedProfiles.has(authorizationKey(profile));
+export const clearProfileAuthorizationDenial = profile => deniedProfiles.delete(authorizationKey(profile));
+export const profileAuthorizationEpoch = (profile) => authorizationEpochs.get(authorizationKey(profile)) || 0;
+export function subscribeAuthorizationDenial(listener) {
+  authorizationListeners.add(listener);
+  return () => authorizationListeners.delete(listener);
+}
+export function denyProfileAuthorization(profile) {
+  profile = authorizationKey(profile);
+  deniedProfiles.add(profile);
+  authorizationEpochs.set(profile, profileAuthorizationEpoch(profile) + 1);
+  for (const listener of authorizationListeners) listener(profile);
+}
+
+export function useProfileSectionRefresh(active, { setQuery, refreshSessions, refreshPins }) {
+  const previousActive = useRef(active);
+  useEffect(() => {
+    const changed = previousActive.current !== active;
+    previousActive.current = active;
+    if (changed) setQuery('');
+    if (!active) { void refreshSessions(changed ? '' : undefined); void refreshPins(); }
+  }, [active, setQuery, refreshSessions, refreshPins]);
+}
 
 /**
  * Session list/search/CRUD state for the Hermes chat workspace.
@@ -27,6 +55,11 @@ export function useHermesSessions({
   profile,
   getActiveSessionIds,
   onPrefetchSnapshot,
+  onAuthenticatedRoster,
+  onSearchMembership,
+  onAuthorizationFailure,
+  onSessionDeleted,
+  getDeletionGeneration,
   canPrefetch,
 }) {
   const [sessions, setSessions] = useState([]);
@@ -36,11 +69,13 @@ export function useHermesSessions({
   const [pinnedIds, setPinnedIds] = useState([]);
   const [searching, setSearching] = useState(false);
 
+  const searchSourceRef = useRef({});
   const queryRef = useRef(query);
   const submittedQueryRef = useRef('');
   const listGenerationRef = useRef(0);
+  const listFlightRef = useRef(null);
+  const refreshSessionsRef = useRef(null);
   const listAliveRef = useRef(false);
-  const listWritesRef = useRef(new Map());
   const initialListRef = useRef(null);
   const prefetchFlightsRef = useRef(new Map());
   const prefetchWritesRef = useRef(new Map());
@@ -87,8 +122,10 @@ export function useHermesSessions({
       const reqRuntime = runtime;
       const reqProfile = profile;
       const run = ++prefetchRunRef.current;
+      const epoch = profileAuthorizationEpoch(reqProfile);
+      const deletionGeneration = getDeletionGeneration?.(reqProfile);
       const isCurrent = () =>
-        prefetchRunRef.current === run &&
+        profileAuthorizationEpoch(reqProfile) === epoch && getDeletionGeneration?.(reqProfile) === deletionGeneration && prefetchRunRef.current === run &&
         runtimeRef.current === reqRuntime &&
         profileRef.current === reqProfile && (!canPrefetch || canPrefetch());
       prefetchTimerRef.current = setTimeout(
@@ -113,7 +150,11 @@ export function useHermesSessions({
                 reqProfile,
               );
               if (!stillCurrent()) continue;
-              if (!transcriptNeedsPrefetch(cached, row) || prefetchFlightsRef.current.has(key)) continue;
+              if (!transcriptNeedsPrefetch(cached, row)) {
+                onPrefetchSnapshot?.(sessionId, cached.messages, cached.title, reqRuntime, reqProfile);
+                continue;
+              }
+              if (prefetchFlightsRef.current.has(key)) continue;
               const flight = prefetchTranscript({
                 sessionId,
                 sessionRow: row,
@@ -128,13 +169,17 @@ export function useHermesSessions({
                     if (prefetchWritesRef.current.get(key) === write) prefetchWritesRef.current.delete(key);
                   }).catch(() => {});
                 },
-                onSnapshot: (messages, title) => onPrefetchSnapshot?.(sessionId, messages, title, reqRuntime, reqProfile),
+                onSnapshot: (messages, title, servingProfile) => onPrefetchSnapshot?.(sessionId, messages, title, reqRuntime, reqProfile, servingProfile),
               });
               prefetchFlightsRef.current.set(key, flight);
               try { await flight; } finally {
                 if (prefetchFlightsRef.current.get(key) === flight) prefetchFlightsRef.current.delete(key);
               }
-            } catch {
+            } catch (error) {
+              if (stillCurrent() && /^(401|403):/.test(String(error?.message || ''))) {
+                if (onAuthorizationFailure) onAuthorizationFailure(reqProfile);
+                else denyProfileAuthorization(reqProfile);
+              }
               // Best-effort: leave the cache as-is for this session.
             }
           }
@@ -142,8 +187,39 @@ export function useHermesSessions({
         PREFETCH_DELAY_MS,
       );
     },
-    [cacheStore, profile, runtime, onPrefetchSnapshot, canPrefetch],
+    [cacheStore, profile, runtime, onPrefetchSnapshot, canPrefetch, onAuthorizationFailure, getDeletionGeneration],
   );
+
+  useEffect(() => subscribeAuthorizationDenial((deniedProfile) => {
+    if (authorizationKey(profileRef.current) !== deniedProfile) return;
+    cancelPrefetch();
+    onSearchMembership?.(deniedProfile, searchSourceRef.current, []);
+    listGenerationRef.current += 1;
+    initialListRef.current = null;
+    setSessions(previous => previous.length ? [] : previous);
+    setSessionsLoading(false);
+    setSearching(false);
+    setSessionsError('Session authorization failed');
+  }), [cancelPrefetch, onSearchMembership]);
+
+  useEffect(() => {
+    const onDeleted = (deletedProfile, id, sourceOwner) => {
+      if (authorizationKey(profileRef.current) !== authorizationKey(deletedProfile)) return;
+      cancelPrefetch();
+      const replaceFlight = listFlightRef.current === listGenerationRef.current;
+      listGenerationRef.current += 1;
+      listFlightRef.current = null;
+      initialListRef.current = null;
+      onSearchMembership?.(deletedProfile, searchSourceRef.current, null, id);
+      setSessions(rows => rows.filter(row => row?.id !== id && row?.session_id !== id));
+      setSessionsLoading(false);
+      if (replaceFlight && sourceOwner !== ownerRef.current) {
+        void refreshSessionsRef.current?.();
+      }
+    };
+    deletionListeners.add(onDeleted);
+    return () => deletionListeners.delete(onDeleted);
+  }, [cancelPrefetch, onSearchMembership]);
 
   // Prefetch work never survives a profile/runtime swap or unmount.
   useEffect(() => {
@@ -155,11 +231,14 @@ export function useHermesSessions({
   // list immediately so its sessions never flash under the new profile, and
   // let the in-flight guard below discard any late result from the old runtime.
   useEffect(() => {
+    const searchSource = searchSourceRef.current;
     runtimeRef.current = runtime;
     profileRef.current = profile;
     listAliveRef.current = true;
     initialListRef.current = null;
-    submittedQueryRef.current = String(queryRef.current || '').trim();
+    submittedQueryRef.current = '';
+    queryRef.current = '';
+    setQuery('');
     setSessions([]);
     setSessionsLoading(true);
     setSessionsError(null);
@@ -168,10 +247,11 @@ export function useHermesSessions({
     setPinnedIds([]);
     setSearching(false);
     return () => {
+      onSearchMembership?.(profile, searchSource, []);
       listAliveRef.current = false;
       listGenerationRef.current += 1;
     };
-  }, [runtime, profile]);
+  }, [runtime, profile, onSearchMembership]);
 
   const refreshPins = useCallback(async () => {
     const reqRuntime = runtime;
@@ -209,18 +289,10 @@ export function useHermesSessions({
     async (search, initial = false) => {
       const reqRuntime = runtime;
       const reqProfile = profile;
-      const cacheProfile = reqProfile || 'default';
       if (!listAliveRef.current || runtimeRef.current !== reqRuntime || profileRef.current !== reqProfile) return;
       if (!initial && search === undefined && runtime.connectionState === 'open' && initialListRef.current) {
         const flight = initialListRef.current;
         if (flight.generation === listGenerationRef.current) {
-          if (!submittedQueryRef.current && !flight.applied) {
-            const cached = await readSessionList(cacheStore(), reqProfile).catch(() => null);
-            if (listAliveRef.current && runtimeRef.current === reqRuntime && profileRef.current === reqProfile &&
-                listGenerationRef.current === flight.generation && !submittedQueryRef.current && !flight.applied && cached?.sessions?.length) {
-              setSearching(false); setSessions(cached.sessions); setSessionsError(null);
-            }
-          }
           const succeeded = await flight.promise;
           if (initialListRef.current === flight) initialListRef.current = null;
           if (succeeded) {
@@ -231,27 +303,21 @@ export function useHermesSessions({
               listGenerationRef.current !== flight.generation) return;
         } else if (initialListRef.current === flight) initialListRef.current = null;
       }
-      if (search !== undefined) submittedQueryRef.current = String(search || '').trim();
+      if (search !== undefined) {
+        const nextQuery = String(search || '').trim();
+        if (nextQuery !== submittedQueryRef.current) onSearchMembership?.(reqProfile, searchSourceRef.current, []);
+        submittedQueryRef.current = nextQuery;
+      }
       const submitted = submittedQueryRef.current;
       const generation = ++listGenerationRef.current;
+      listFlightRef.current = generation;
+      const epoch = profileAuthorizationEpoch(reqProfile);
+      const deletionGeneration = getDeletionGeneration?.(reqProfile);
       cancelPrefetch();
       const isCurrent = () =>
-        listAliveRef.current && listGenerationRef.current === generation &&
+        profileAuthorizationEpoch(reqProfile) === epoch && getDeletionGeneration?.(reqProfile) === deletionGeneration && listAliveRef.current && listGenerationRef.current === generation &&
         runtimeRef.current === reqRuntime && profileRef.current === reqProfile;
       const searching = Boolean(submitted);
-      // Local-first: cached session list renders immediately (never for search
-      // results — those are always live).
-      if (!searching && !initial && runtime.connectionState === 'open') {
-        await listWritesRef.current.get(cacheProfile)?.catch(() => {});
-        if (!isCurrent()) return;
-        const cached = await readSessionList(cacheStore(), reqProfile);
-        if (isCurrent() && cached?.sessions?.length) {
-          setSearching(false);
-          setSessions(cached.sessions);
-          setSessionsError(null);
-        }
-      }
-      if (!isCurrent()) return;
       setSessionsLoading(true);
       setSessionsError(null);
       try {
@@ -264,6 +330,7 @@ export function useHermesSessions({
             const found = Array.isArray(result)
               ? result
               : result?.results || result?.sessions || [];
+            onSearchMembership?.(reqProfile, searchSourceRef.current, found);
             setSessions(found);
           }
         } else {
@@ -273,37 +340,33 @@ export function useHermesSessions({
           });
           const list = result.sessions || [];
           if (isCurrent()) {
+            onAuthenticatedRoster?.(reqProfile, list);
             setSearching(false);
             setSessions(list);
             if (initialListRef.current?.generation === generation) {
               initialListRef.current.applied = true;
               initialListRef.current.list = list;
             }
-            const previous = listWritesRef.current.get(cacheProfile);
-            const write = (previous || Promise.resolve()).catch(() => {}).then(() => {
-              if (isCurrent()) return writeSessionList(cacheStore(), list, reqProfile);
-            });
-            listWritesRef.current.set(cacheProfile, write);
-            try {
-              await write;
-            } finally {
-              if (listWritesRef.current.get(cacheProfile) === write) {
-                listWritesRef.current.delete(cacheProfile);
-              }
-            }
             if (isCurrent()) scheduleTranscriptPrefetch(list);
           }
         }
       } catch (error) {
+        if (isCurrent() && /^(401|403):/.test(String(error?.message || ''))) {
+          if (onAuthorizationFailure) onAuthorizationFailure(reqProfile);
+          else denyProfileAuthorization(reqProfile);
+        }
         if (isCurrent()) setSessionsError(error.message || String(error));
         return false;
       } finally {
+        if (listFlightRef.current === generation) listFlightRef.current = null;
         if (isCurrent()) setSessionsLoading(false);
       }
       return true;
     },
-    [cacheStore, cancelPrefetch, profile, runtime, scheduleTranscriptPrefetch],
+    [cancelPrefetch, profile, runtime, scheduleTranscriptPrefetch, onAuthenticatedRoster, onSearchMembership, onAuthorizationFailure, getDeletionGeneration],
   );
+
+  refreshSessionsRef.current = refreshSessions;
 
   const startInitialList = useCallback(() => {
     if (initialListRef.current) return initialListRef.current.promise;
@@ -328,7 +391,10 @@ export function useHermesSessions({
     async (sessionId) => {
       if (!listAliveRef.current || ownerRef.current !== owner) return;
       await runtime.sessions.delete(sessionId);
+      onSessionDeleted?.(profile, sessionId);
+      for (const listener of deletionListeners) listener(profile, sessionId, owner);
       if (!listAliveRef.current || ownerRef.current !== owner) return;
+      onSearchMembership?.(profile, searchSourceRef.current, null, sessionId);
       // Best-effort cleanup so deleted sessions don't leave stale pins.
       if (pinnedIdsRef.current.includes(sessionId)) {
         try {
@@ -352,7 +418,7 @@ export function useHermesSessions({
       }
       await refreshSessions();
     },
-    [refreshSessions, runtime, profile, owner],
+    [refreshSessions, runtime, profile, owner, onSearchMembership, onSessionDeleted],
   );
 
   const togglePin = useCallback(async (sessionId) => {
@@ -401,6 +467,7 @@ export function useHermesSessions({
     renameSession,
     removeSession,
     pinnedIds,
+    refreshPins,
     togglePin,
     searching,
   };
