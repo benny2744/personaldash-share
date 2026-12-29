@@ -18,6 +18,7 @@ function bundle() {
       '@/lib/cache/diagnostics$': adapters,
       './useHermesConnection$': adapters,
       './useHermesSessions$': adapters,
+      '@/hooks/useHermesSessions$': adapters,
       './useHermesProfiles$': adapters,
       './useHermesModels$': adapters,
       './useNativeActivity$': adapters,

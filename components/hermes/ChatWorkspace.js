@@ -270,32 +270,10 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {showSessions ? (
           <>
-            <SessionSidebar
-              key={chat.profile}
-              taskStatus={taskStatus}
-              nativeActivity={chat.nativeActivity}
-              className="shrink-0"
-              style={{ width: panels.sessionsWidth }}
-              sessions={chat.sessions}
-              loading={chat.sessionsLoading}
-              error={chat.sessionsError}
+            <SessionSidebar chat={chat} taskStatus={taskStatus}
               activeId={selectedId || chat.state.storedSessionId || chat.state.liveSessionId}
-              activeLiveId={preBind ? null : chat.state.liveSessionId}
-              currentStatus={preBind ? null : displayStatus}
-              query={chat.query}
-              onQueryChange={chat.setQuery}
-              onSearch={chat.refreshSessions}
-              onNew={() => chat.createSession()}
-              onSelect={chat.resumeSession}
-              onRename={chat.renameSession}
-              onDelete={chat.removeSession}
-              pinnedIds={chat.pinnedIds}
-              onTogglePin={chat.togglePin}
-              searching={chat.searching}
-              profiles={chat.profiles}
-              activeProfile={chat.profile}
-              onSelectProfile={chat.selectProfile}
-            />
+              activeLiveId={preBind ? null : chat.state.liveSessionId} currentStatus={preBind ? null : displayStatus}
+              className="shrink-0" style={{ width: panels.sessionsWidth }} />
             <div
               className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--accent-muted)]"
               onMouseDown={(event) => {
@@ -342,7 +320,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             </div>
           ) : null}
           {chat.selectionRetry ? <div role="status" className="border-b px-4 py-2 text-sm">Could not open {retryRow?.title || retryRow?.preview || 'this chat'}. <button type="button" className="underline" onClick={() => { void chat.resumeSession(chat.selectionRetry).catch(() => {}); }}>Retry</button></div> : null}
-          {recent ? <div className="flex min-h-0 flex-1 flex-col">
+          {recent && !chat.transcriptPreview ? <div className="flex min-h-0 flex-1 flex-col">
             <div data-layout="chat-session-header" className="flex min-h-8 shrink-0 items-center border-b border-[var(--border)] px-4 text-sm font-semibold">{preBind ? openingTitle : chat.state.title || 'Hermes Chat'}</div>
             <RecentAnswer answer={recent} kept={Boolean(retained)} onKeep={() => setReading({ token: chat.readingToken, answer: recent })} onJump={() => setReading(null)} />
           </div> : <>
@@ -376,6 +354,9 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onClarify={chat.respondClarify}
             onSecret={chat.respondSecret}
           /> : null}
+          <div className="shrink-0 px-4 pt-1 text-xs text-[var(--text-secondary)]" aria-label="Current profile">
+            {chat.profiles.find(row => chat.profile ? !row.isDefault && row.name === chat.profile : row.isDefault)?.displayName || chat.profile || 'Default'}
+          </div>
           <div className="relative shrink-0">
           <Composer
             key={chat.attachmentOwner}
@@ -497,37 +478,10 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onClick={() => setMobileSessionsOpen(false)}
           />
           <div className="absolute inset-y-0 left-0 w-[min(320px,90vw)] bg-[var(--surface-card)] shadow-xl">
-            <SessionSidebar
-              key={chat.profile}
-              taskStatus={taskStatus}
-              nativeActivity={chat.nativeActivity}
-              className="h-full"
-              sessions={chat.sessions}
-              loading={chat.sessionsLoading}
-              error={chat.sessionsError}
+            <SessionSidebar chat={chat} taskStatus={taskStatus}
               activeId={selectedId || chat.state.storedSessionId || chat.state.liveSessionId}
-              activeLiveId={preBind ? null : chat.state.liveSessionId}
-              currentStatus={preBind ? null : displayStatus}
-              query={chat.query}
-              onQueryChange={chat.setQuery}
-              onSearch={chat.refreshSessions}
-              onNew={async () => {
-                await chat.createSession();
-                setMobileSessionsOpen(false);
-              }}
-              onSelect={(id) => {
-                setMobileSessionsOpen(false);
-                Promise.resolve().then(() => chat.resumeSession(id)).catch(() => {});
-              }}
-              onRename={chat.renameSession}
-              onDelete={chat.removeSession}
-              pinnedIds={chat.pinnedIds}
-              onTogglePin={chat.togglePin}
-              searching={chat.searching}
-              profiles={chat.profiles}
-              activeProfile={chat.profile}
-              onSelectProfile={chat.selectProfile}
-            />
+              activeLiveId={preBind ? null : chat.state.liveSessionId} currentStatus={preBind ? null : displayStatus}
+              className="h-full" onSelected={() => setMobileSessionsOpen(false)} />
           </div>
         </div>
       ) : null}

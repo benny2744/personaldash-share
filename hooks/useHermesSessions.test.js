@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
-import { useHermesSessions } from './useHermesSessions.js';
+import { clearProfileAuthorizationDenial, denyProfileAuthorization, profileAuthorizationEpoch, useHermesSessions, useProfileSectionRefresh } from './useHermesSessions.js';
 
 // Same hook dispatcher approach as useHermesConnection.test.js, with memoized callbacks.
 function harness(props) {
@@ -25,13 +25,54 @@ function harness(props) {
   function HookRender(next = props) {
     props = next; index = 0; effects = [];
     const previous = internals.H; internals.H = dispatcher;
-    try { value = useHermesSessions(props); } finally { internals.H = previous; }
+    try { value = useHermesSessions(props); useProfileSectionRefresh(props.sectionActive ?? true, value); } finally { internals.H = previous; }
     effects.forEach((f) => f()); return value;
   }
   return { render: HookRender, get value() { return value; }, unmount() { mounted = false; slots.forEach((s) => s?.cleanup?.()); } };
 }
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+test('launch and named default authorization are isolated in mounted lists', async () => {
+  const f = fixture();
+  const launch = harness({ ...f.props, profile: '' });
+  const named = harness({ ...f.props, profile: 'default' });
+  launch.render(); named.render();
+  try {
+    const namedEpoch = profileAuthorizationEpoch('default');
+    denyProfileAuthorization(''); await flush();
+    assert.equal(launch.value.sessionsError, 'Session authorization failed');
+    assert.equal(named.value.sessionsError, null);
+    assert.equal(profileAuthorizationEpoch('default'), namedEpoch);
+    clearProfileAuthorizationDenial('');
+    const launchEpoch = profileAuthorizationEpoch('');
+    denyProfileAuthorization('default'); await flush();
+    assert.equal(profileAuthorizationEpoch(''), launchEpoch);
+    assert.equal(named.value.sessionsError, 'Session authorization failed');
+  } finally {
+    clearProfileAuthorizationDenial(''); clearProfileAuthorizationDenial('default');
+    launch.unmount(); named.unmount(); f.close();
+  }
+});
+test('deletion reports its captured owner immediately after success even after a profile switch', async () => {
+  const f = fixture(); const pending = deferred(); const notifications = [];
+  f.props.runtime.sessions.delete = () => pending.promise;
+  f.h.render({ ...f.props, onSessionDeleted: (...args) => notifications.push(args) });
+  try {
+    const removal = f.h.value.removeSession('shared');
+    f.h.render({ ...f.props, profile: 'two' });
+    pending.resolve(); await removal; await flush();
+    assert.deepEqual(notifications, [['one', 'shared']]);
+  } finally { f.close(); }
+});
+test('failed deletion does not report success', async () => {
+  const f = fixture(); const notifications = [];
+  f.props.runtime.sessions.delete = async () => { throw Error('delete failed'); };
+  f.h.render({ ...f.props, onSessionDeleted: (...args) => notifications.push(args) });
+  try {
+    await assert.rejects(f.h.value.removeSession('shared'), /delete failed/);
+    assert.deepEqual(notifications, []);
+  } finally { f.close(); }
+});
 function fixture() {
   const requests = [];
   const runtime = { connectionState: 'open', sessions: {
@@ -55,6 +96,24 @@ test('late recent response cannot replace an explicitly submitted search', async
     f.requests[0].resolve({ sessions: [{ id: 'recent' }] }); await flush();
     assert.deepEqual(f.h.value.sessions, [{ id: 'match' }]);
     assert.equal(f.h.value.searching, true);
+  } finally { f.close(); }
+});
+
+test('profile section resets the real submitted search when ownership changes', async () => {
+  const f = fixture();
+  try {
+    f.props.sectionActive = false; f.h.render(); await flush();
+    f.requests.at(-1).resolve({ sessions: [{ id: 'recent' }] }); await flush();
+    f.h.value.setQuery('needle'); f.h.value.refreshSessions('needle'); await flush();
+    f.requests.at(-1).resolve({ results: [{ id: 'match' }] }); await flush();
+    assert.equal(f.h.value.searching, true);
+    f.props.sectionActive = true; f.h.render(); await flush();
+    f.props.sectionActive = false; f.h.render(); await flush();
+    assert.equal(f.requests.at(-1).type, 'list');
+    f.requests.at(-1).resolve({ sessions: [{ id: 'recent' }] }); await flush();
+    assert.equal(f.h.value.query, '');
+    assert.equal(f.h.value.searching, false);
+    assert.deepEqual(f.h.value.sessions, [{ id: 'recent' }]);
   } finally { f.close(); }
 });
 
@@ -104,73 +163,86 @@ test('clear wins over old search and profile swap ignores old responses', async 
     assert.deepEqual(f.h.value.sessions, [{ id: 'recent' }]); assert.equal(f.h.value.searching, false);
     f.h.value.refreshSessions('owned'); await flush();
     f.h.value.setQuery('profile draft'); await flush();
-    const nextCalls = []; const nextRuntime = { sessions: { search(q) { nextCalls.push(q); return Promise.resolve({ results: [{ id: 'new-profile' }] }); } } };
+    const nextCalls = []; const nextRuntime = { sessions: { list() { nextCalls.push('list'); return Promise.resolve({ sessions: [{ id: 'new-profile' }] }); }, search(q) { nextCalls.push(q); return Promise.resolve({ results: [] }); } } };
     f.h.render({ ...f.props, runtime: nextRuntime, profile: 'two' }); await flush();
     f.h.value.refreshSessions(); await flush();
-    assert.deepEqual(nextCalls, ['profile draft']);
+    assert.deepEqual(nextCalls, ['list']);
+    assert.equal(f.h.value.query, '');
     f.requests[2].resolve({ results: [{ id: 'wrong-profile' }] }); await flush();
     assert.deepEqual(f.h.value.sessions, [{ id: 'new-profile' }]);
   } finally { f.close(); }
 });
 
-test('stale cached recent read cannot overwrite search or issue list request', async () => {
-  const f = fixture(); const cached = deferred();
-  f.store.getRecord = () => cached.promise;
+test('a second mounted profile list can refresh pins after the active list changes them', async () => {
+  const f = fixture();
+  let pins = [];
+  globalThis.fetch = async (_url, options) => {
+    if (options?.method === 'POST') { const { sessionId, pinned } = JSON.parse(options.body); pins = pinned ? [...pins, sessionId] : pins.filter(id => id !== sessionId); }
+    return { ok: true, json: async () => ({ pins: pins.map(sessionId => ({ sessionId })) }) };
+  };
+  const sibling = harness(f.props); sibling.render();
+  try {
+    await flush();
+    await f.h.value.togglePin('owned'); await flush();
+    assert.deepEqual(sibling.value.pinnedIds, []);
+    await sibling.value.refreshPins(); await flush();
+    assert.deepEqual(sibling.value.pinnedIds, ['owned']);
+  } finally { sibling.unmount(); f.close(); }
+});
+
+test('only a current live roster is admitted, never the cached list', async () => {
+  const f = fixture(); const admitted = []; let reads = 0;
+  f.store.getRecord = async () => { reads++; return { data: { sessions: [{ id: 'cached' }] } }; };
+  f.h.render({ ...f.props, onAuthenticatedRoster: (profile, rows) => admitted.push({ profile, rows }) });
   try {
     f.h.value.refreshSessions(); await flush();
-    f.h.value.refreshSessions('query'); await flush();
-    f.requests[0].resolve({ results: [{ id: 'match' }] }); await flush();
-    cached.resolve({ data: { sessions: [{ id: 'cached' }] } }); await flush();
-    assert.equal(f.requests.length, 1);
-    assert.deepEqual(f.h.value.sessions, [{ id: 'match' }]);
+    assert.equal(reads, 0);
+    assert.deepEqual(f.h.value.sessions, []);
+    f.requests[0].resolve({ sessions: [{ id: 'verified' }] }); await flush();
+    assert.deepEqual(admitted, [{ profile: 'one', rows: [{ id: 'verified' }] }]);
+    assert.deepEqual(f.h.value.sessions, [{ id: 'verified' }]);
   } finally { f.close(); }
 });
 
-test('superseded list cache write cannot schedule stale prefetch', async () => {
-  const f = fixture(); const writing = deferred(); const timers = new Map(); let id = 0;
-  const oldSet = globalThis.setTimeout, oldClear = globalThis.clearTimeout;
-  globalThis.setTimeout = (fn) => { timers.set(++id, fn); return id; };
-  globalThis.clearTimeout = (key) => timers.delete(key);
-  f.store.putRecord = () => writing.promise;
+test('sibling denial clears both views and fences a late roster and stale denial', async () => {
+  const f = fixture(); const sibling = harness(f.props); sibling.render();
+  const admitted = [];
+  f.h.render({ ...f.props, onAuthenticatedRoster: (profile, rows) => admitted.push(rows) });
+  try {
+    f.h.value.refreshSessions(); sibling.value.refreshSessions(); await flush();
+    f.requests[0].reject(Error('403: forbidden')); await flush();
+    assert.equal(f.h.value.sessionsError, 'Session authorization failed');
+    assert.equal(sibling.value.sessionsError, 'Session authorization failed');
+    f.requests[1].resolve({ sessions: [{ id: 'stale' }] }); await flush();
+    assert.deepEqual(sibling.value.sessions, []);
+    assert.deepEqual(admitted, []);
+    sibling.value.refreshSessions(); await flush();
+    f.requests[2].resolve({ sessions: [{ id: 'recovered' }] }); await flush();
+    assert.deepEqual(sibling.value.sessions, [{ id: 'recovered' }]);
+  } finally { sibling.unmount(); f.close(); }
+});
+
+test('denial fences an in-flight prefetch and its later authorization failure', async () => {
+  const f = fixture(); const pending = deferred(); const writes = []; const snapshots = [];
+  let timer; const oldSet = globalThis.setTimeout, oldClear = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn) => { timer = fn; return 1; };
+  globalThis.clearTimeout = () => { timer = null; };
+  f.store.putRecord = async (record) => writes.push(record);
+  f.props.runtime.sessions.getMessages = () => pending.promise;
+  f.h.render({ ...f.props, onPrefetchSnapshot: (...args) => snapshots.push(args) });
   try {
     f.h.value.refreshSessions(); await flush();
     f.requests[0].resolve({ sessions: [{ id: 'recent' }] }); await flush();
-    f.h.value.refreshSessions('new'); await flush();
-    f.requests[1].resolve({ results: [{ id: 'match' }] }); await flush();
-    writing.resolve(); await flush();
-    assert.equal(timers.size, 0);
-    assert.deepEqual(f.h.value.sessions, [{ id: 'match' }]);
+    const run = timer(); await flush();
+    denyProfileAuthorization('one'); await flush();
+    f.h.value.refreshSessions(); await flush();
+    f.requests[1].resolve({ sessions: [{ id: 'recovered' }] }); await flush();
+    pending.reject(Error('403: old prefetch')); await run; await flush();
+    assert.deepEqual(f.h.value.sessions, [{ id: 'recovered' }]);
+    assert.equal(f.h.value.sessionsError, null);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(snapshots, []);
   } finally { f.close(); globalThis.setTimeout = oldSet; globalThis.clearTimeout = oldClear; }
-});
-
-test('cached recents restore pinned mode immediately after clearing search', async () => {
-  const f = fixture();
-  try {
-    f.h.value.refreshSessions('query'); await flush();
-    f.requests[0].resolve({ results: [{ id: 'match' }] }); await flush();
-    f.store.getRecord = async () => ({ data: { sessions: [{ id: 'cached' }] } });
-    f.h.value.refreshSessions(''); await flush();
-    assert.deepEqual(f.h.value.sessions, [{ id: 'cached' }]);
-    assert.equal(f.h.value.searching, false);
-    assert.equal(f.h.value.sessionsLoading, true);
-    f.requests[1].resolve({ sessions: [{ id: 'fresh' }] }); await flush();
-  } finally { f.close(); }
-});
-
-test('a subsequent recent refresh waits for the previous cache write', async () => {
-  const f = fixture(); const writing = deferred(); const writes = [];
-  f.store.putRecord = async (row) => { writes.push(row.data.sessions); if (writes.length === 1) await writing.promise; };
-  try {
-    f.h.value.refreshSessions(); await flush();
-    f.requests[0].resolve({ sessions: [{ id: 'first' }] }); await flush();
-    f.h.value.refreshSessions(); await flush();
-    assert.equal(f.requests.length, 1);
-    writing.resolve(); await flush();
-    assert.equal(f.requests.length, 2);
-    f.requests[1].resolve({ sessions: [{ id: 'second' }] }); await flush();
-    assert.deepEqual(writes, [[{ id: 'first' }], [{ id: 'second' }]]);
-    assert.deepEqual(f.h.value.sessions, [{ id: 'second' }]);
-  } finally { writing.resolve(); f.close(); }
 });
 
 test('stale pin closures and pending deletions cannot affect another profile', async () => {
@@ -238,4 +310,104 @@ test('stale rename closure and completion do not mutate or refresh another profi
     assert.equal(calls, 1);
     assert.equal(f.requests.length, 0);
   } finally { f.close(); }
+});
+
+
+test('deletion after a profile round trip replaces the current flight', async () => {
+  const f = fixture(); const deletion = deferred(); const admitted = [];
+  f.props.runtime.sessions.delete = () => deletion.promise;
+  const props = { ...f.props, onAuthenticatedRoster: (profile, rows) => admitted.push({ profile, rows }) };
+  f.h.render(props);
+  try {
+    const removing = f.h.value.removeSession('shared');
+    f.h.render({ ...props, profile: 'two' });
+    f.h.render(props); await flush();
+    f.h.value.refreshSessions(); await flush();
+    deletion.resolve(); await removing; await flush();
+    assert.equal(f.requests.length, 2);
+    f.requests[1].resolve({ sessions: [{ id: 'survivor' }] }); await flush();
+    f.requests[0].resolve({ sessions: [{ id: 'shared' }, { id: 'survivor' }] }); await flush();
+    assert.deepEqual(f.h.value.sessions, [{ id: 'survivor' }]);
+    assert.equal(f.h.value.sessionsLoading, false);
+    assert.deepEqual(admitted, [{ profile: 'one', rows: [{ id: 'survivor' }] }]);
+  } finally { deletion.resolve(); f.close(); }
+});
+
+test('same-owner deletion starts only one replacement list', async () => {
+  const f = fixture(); const deletion = deferred();
+  f.props.runtime.sessions.delete = () => deletion.promise;
+  try {
+    const removing = f.h.value.removeSession('shared');
+    f.h.value.refreshSessions(); await flush();
+    deletion.resolve(); await flush();
+    assert.equal(f.requests.length, 2);
+    f.requests[1].resolve({ sessions: [{ id: 'survivor' }] });
+    await removing; await flush();
+    f.requests[0].resolve({ sessions: [{ id: 'shared' }, { id: 'survivor' }] }); await flush();
+    assert.deepEqual(f.h.value.sessions, [{ id: 'survivor' }]);
+    assert.equal(f.h.value.sessionsLoading, false);
+  } finally { deletion.resolve(); f.close(); }
+});
+
+for (const query of ['', 'needle']) for (const order of ['before', 'after']) test(`confirmed deletion preserves sibling ${query ? 'search' : 'list'} when response arrives ${order}`, async () => {
+  const f = fixture(); const deletion = deferred(); const admitted = [];
+  f.props.runtime.sessions.delete = () => deletion.promise;
+  const sibling = harness({ ...f.props, onAuthenticatedRoster: (_profile, rows) => admitted.push(rows) }); sibling.render();
+  const rows = [{ id: 'shared' }, { id: 'survivor' }];
+  const response = query ? { results: rows } : { sessions: rows };
+  try {
+    const removing = f.h.value.removeSession('shared');
+    f.h.render({ ...f.props, profile: 'two' });
+    sibling.value.refreshSessions(query); await flush();
+    const old = f.requests.at(-1);
+    if (order === 'before') { old.resolve(response); await flush(); }
+    deletion.resolve(); await removing; await flush();
+    if (order === 'after') {
+      assert.equal(f.requests.length, 2);
+      assert.equal(f.requests[1].type, query ? 'search' : 'list');
+      if (query) assert.equal(f.requests[1].query, query);
+      f.requests[1].resolve(query ? { results: [{ id: 'survivor' }] } : { sessions: [{ id: 'survivor' }] }); await flush();
+      old.resolve(response); await flush();
+      if (!query) assert.deepEqual(admitted, [[{ id: 'survivor' }]]);
+    }
+    assert.deepEqual(sibling.value.sessions, [{ id: 'survivor' }]);
+    assert.equal(sibling.value.sessionsLoading, false);
+  } finally { deletion.resolve(); sibling.unmount(); f.close(); }
+});
+
+test('authorization denial fences both a replacement roster and its stale predecessor', async () => {
+  const f = fixture(); const deletion = deferred(); const admitted = [];
+  f.props.runtime.sessions.delete = () => deletion.promise;
+  const sibling = harness({ ...f.props, onAuthenticatedRoster: (_profile, rows) => admitted.push(rows) }); sibling.render();
+  try {
+    const removing = f.h.value.removeSession('shared');
+    f.h.render({ ...f.props, profile: 'two' });
+    sibling.value.refreshSessions(); await flush();
+    deletion.resolve(); await removing; await flush();
+    assert.equal(f.requests.length, 2);
+    denyProfileAuthorization('one'); await flush();
+    f.requests[1].resolve({ sessions: [{ id: 'survivor' }] });
+    f.requests[0].resolve({ sessions: [{ id: 'shared' }, { id: 'survivor' }] }); await flush();
+    assert.deepEqual(sibling.value.sessions, []);
+    assert.deepEqual(admitted, []);
+    assert.equal(sibling.value.sessionsError, 'Session authorization failed');
+  } finally { clearProfileAuthorizationDenial('one'); deletion.resolve(); sibling.unmount(); f.close(); }
+});
+
+test('deletion notification affects only the captured profile when another list becomes active', async () => {
+  const f = fixture(); const deletion = deferred();
+  f.props.runtime.sessions.delete = () => deletion.promise;
+  const other = harness({ ...f.props, profile: 'two' }); other.render();
+  try {
+    other.value.refreshSessions(); await flush();
+    f.requests.at(-1).resolve({ sessions: [{ id: 'shared' }] }); await flush();
+    const removing = f.h.value.removeSession('shared');
+    f.h.render({ ...f.props, profile: 'two' });
+    const active = harness({ ...f.props, sectionActive: false }); active.render({ ...f.props, sectionActive: true });
+    await flush();
+    deletion.resolve(); await removing; await flush();
+    assert.deepEqual(other.value.sessions, [{ id: 'shared' }]);
+    assert.equal(active.value.sessionsLoading, false);
+    active.unmount();
+  } finally { deletion.resolve(); other.unmount(); f.close(); }
 });

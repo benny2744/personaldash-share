@@ -13,13 +13,21 @@ const deferred = () => { let resolve, reject; const promise = new Promise((a,b) 
 const flush = async () => { for (let i=0; i<80; i++) await Promise.resolve(); };
 const stub = (path, exports) => mock.module(new URL(path, import.meta.url), { namedExports: exports });
 stub('../lib/agents/hermesRuntime.js', { createHermesRuntime: ({profile}) => runtimes.get(profile) });
-stub('./useHermesConnection.js', { useHermesConnection: ({runtime,onEvent,onConnectionState}) => { runtime.emit = onEvent; runtime.emitState = onConnectionState; const stateCallback = React.useRef(onConnectionState); stateCallback.current = onConnectionState; React.useEffect(() => { stateCallback.current('open'); }, [runtime]); return { ensureConnected: async () => {} }; } });
-stub('./useHermesSessions.js', { useHermesSessions: ({runtime}) => ({ sessions: [], waitForPrefetchWrite: async () => {}, refreshSessions: () => runtime.refresh?.() ?? Promise.resolve(), removeSession: id => runtime.sessions.delete(id), renameSession: (...args) => runtime.sessions.rename(...args) }) });
-stub('./useHermesProfiles.js', { useHermesProfiles: () => ({ profiles: [] }) });
+stub('./useHermesConnection.js', { useHermesConnection: ({runtime,onEvent,onConnectionState}) => { runtime.emit = onEvent; runtime.emitState = onConnectionState; const stateCallback = React.useRef(onConnectionState); stateCallback.current = onConnectionState; React.useEffect(() => { stateCallback.current('open'); }, [runtime]); return { ensureConnected: () => runtime.ensureConnected?.() ?? Promise.resolve() }; } });
+const authEpochs = new Map(), authDenied = new Set(), authListeners = new Set();
+const authKey = profile => profile ?? '';
+const profileAuthorizationEpoch = profile => authEpochs.get(authKey(profile)) || 0;
+const profileAuthorizationDenied = profile => authDenied.has(authKey(profile));
+const clearProfileAuthorizationDenial = profile => authDenied.delete(authKey(profile));
+const denyProfileAuthorization = profile => { const key = authKey(profile); authDenied.add(key); authEpochs.set(key, profileAuthorizationEpoch(key) + 1); for (const listener of authListeners) listener(key); };
+const subscribeAuthorizationDenial = listener => { authListeners.add(listener); return () => authListeners.delete(listener); };
+stub('./useHermesSessions.js', { profileAuthorizationEpoch, profileAuthorizationDenied, clearProfileAuthorizationDenial, denyProfileAuthorization, subscribeAuthorizationDenial, useHermesSessions: ({runtime, profile, onAuthenticatedRoster, onSessionDeleted}) => { React.useEffect(() => { onAuthenticatedRoster(profile, runtime.roster || []); }, [runtime, profile, onAuthenticatedRoster]); return ({ sessions: [], waitForPrefetchWrite: async () => {}, refreshSessions: () => runtime.refresh?.() ?? Promise.resolve(), removeSession: async id => { await runtime.sessions.delete(id); onSessionDeleted?.(profile, id); }, renameSession: (...args) => runtime.sessions.rename(...args) }); } });
+const profileCatalog = [{ name: 'default', isDefault: true }, { name: 'b' }, { name: 'c' }];
+stub('./useHermesProfiles.js', { useHermesProfiles: () => ({ profiles: profileCatalog }) });
 stub('./useHermesModels.js', { useHermesModels: () => ({ switching: false, queued: false, models: {groups: []}, handleModelEvent() {}, settlePendingSwitch: async () => {} }) });
 stub('./useNativeActivity.js', { useNativeActivity: () => ({}) });
 stub('../lib/cache/localStore.js', { getLocalStore: () => ({}) });
-stub('../lib/cache/hermesCache.js', { readTranscript: (...args) => readCachedTranscript(...args), writeTranscript: async (...args) => { writtenTranscripts.push(args); }, decideTranscriptSync: cached => cached ? syncDecision : 'replace', mergeTranscriptTail: (a,b) => [...a,...b] });
+stub('../lib/cache/hermesCache.js', { deleteTranscript: async () => {}, readTranscript: (...args) => readCachedTranscript(...args), writeTranscript: async (...args) => { writtenTranscripts.push(args); }, decideTranscriptSync: cached => cached ? syncDecision : 'replace', mergeTranscriptTail: (a,b) => [...a,...b] });
 stub('../lib/cache/diagnostics.js', { markSync() {} });
 const { useHermesChat: invokeHook } = await import('./useHermesChat.js');
 
@@ -44,8 +52,8 @@ function fixture() {
   globalThis.FileReader=class { readAsDataURL(file) { file.arrayBuffer().then(bytes => { this.result=`data:${file.type};base64,${Buffer.from(bytes).toString('base64')}`; this.onload(); }); } };
   globalThis.window={localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)}};
   const make = profile => { const rt={ descriptor:{profile}, onServerRequest:handler=>{rt.request=handler;return ()=>{}}, connectionState:'open', history:[], sessions:{ create:async()=>({session_id:'same',stored_session_id:'same'}), delete:async()=>{}, rename:async()=>{}, getLatestDescendant:async()=>null, resume:async id=>({session_id:id,stored_session_id:id,running:false}), get:async()=>({message_count:rt.history.length}), getMessages:async()=>({messages:rt.history}), usage:async()=>({}) }, prompt:{submit:async()=>{},submitImages:async()=>{}}, activity:{list:async()=>({subagents:[]})}, commands:{} }; const sessionMethods = rt.sessions; let fetch = sessionMethods.getMessages; Object.defineProperty(sessionMethods, 'getMessages', { get() { return async (id, opts) => { const result = await fetch(id, opts); return { session_id: id, profile: profile || 'default', ...result }; }; }, set(value) { fetch = value; } }); runtimes.set(profile,rt); return rt; };
-  writtenTranscripts = []; runtimes.clear(); const a=make(''), b=make('b'); const h=mount();
-  return {h,a,b,storage,close(){h.unmount(); globalThis.window=oldWindow; globalThis.FileReader=oldReader; readCachedTranscript=async()=>null; syncDecision='replace'; runtimes.clear();}};
+  authEpochs.clear(); authDenied.clear(); writtenTranscripts = []; runtimes.clear(); const a=make(''), b=make('b'), c=make('c'); a.roster=[{id:'same'}]; b.roster=[{id:'B'},{id:'same'}]; c.roster=[{id:'same'}]; const h=mount();
+  return {h,a,b,c,storage,close(){h.unmount(); globalThis.window=oldWindow; globalThis.FileReader=oldReader; readCachedTranscript=async()=>null; syncDecision='replace'; runtimes.clear();}};
 }
 const emit=(rt,type,payload={},session_id='same')=>rt.emit({type,payload,session_id});
 
@@ -97,10 +105,10 @@ test('401 and 403 latest responses block the pending open', async () => {
       await flush(); f.a.sessions.getLatestDescendant = () => lookup.promise;
       f.a.sessions.getLatestMessages = async () => { throw Error(`${status}: denied`); };
       const opening = f.h.value.resumeSession('private').catch(error => error); await flush();
-      assert.equal(f.h.value.unverifiedOwner, false);
+      assert.equal(f.h.value.unverifiedOwner, true);
       assert.equal(f.h.value.recentAnswer, null);
       lookup.resolve(null);
-      assert.match((await opening).message, /authorization failed/);
+      assert.equal(await opening, null);
     } finally { lookup.resolve(null); f.close(); }
   }
 });
@@ -120,7 +128,7 @@ test('late preview denial during overflow refresh blocks fallback and canonical 
       assert.equal(calls, 2);
       denied.reject(Error('403: denied')); await flush();
       if (fallback) final.reject(Error('offline')); else final.resolve({ messages: [{ id: 7, role: 'assistant', content: 'secret history' }] });
-      assert.match((await opening).message, /authorization failed/); await flush();
+      assert.equal(await opening, null); await flush();
       assert.equal(f.h.value.unverifiedOwner, true);
       assert.equal(f.h.value.draft, '');
       assert.ok(!JSON.stringify(f.h.value.state.messages).match(/secret history|rpc secret/));
@@ -169,7 +177,7 @@ test('handshake and origin events preserve destination preview and reading token
   } finally { lookup.resolve(null); f.close(); }
 });
 
-test('refreshing a memory preview preserves the transition reading token', async () => {
+test('refreshing a memory preview keeps the full passive history', async () => {
   const f = fixture(); const lookup = deferred(); const fresh = deferred();
   try {
     await flush(); f.h.value.selectProfile('b'); await flush();
@@ -178,19 +186,16 @@ test('refreshing a memory preview preserves the transition reading token', async
     f.b.sessions.getLatestDescendant = () => lookup.promise;
     f.b.sessions.getLatestMessages = () => fresh.promise;
     const opening = f.h.value.resumeSession('B'); await flush();
-    assert.equal(f.h.value.recentAnswer?.content, 'saved answer');
-    const token = f.h.value.readingToken;
-    assert.equal(f.h.value.readingTokenIsCurrent(token), true);
+    assert.deepEqual(f.h.value.transcriptPreview?.messages.map(row => row.content), ['saved answer']);
     fresh.resolve({ session_id: 'B', profile: 'b', messages: [{ id: 2, role: 'assistant', content: 'fresh answer' }] });
     await flush();
     assert.equal(f.h.value.recentAnswer?.content, 'fresh answer');
-    assert.equal(f.h.value.readingToken, token);
-    assert.equal(f.h.value.readingTokenIsCurrent(token), true);
+    assert.deepEqual(f.h.value.transcriptPreview?.messages.map(row => row.content), ['saved answer']);
     lookup.resolve(null); await opening;
   } finally { fresh.resolve({}); lookup.resolve(null); f.close(); }
 });
 
-test('preview denial preserves verified origin before resume and fails closed after resume', async () => {
+test('preview denial clears the active profile before and after resume', async () => {
   for (const afterResume of [false, true]) {
     const f = fixture(); const hold = deferred(); const denied = deferred();
     try {
@@ -203,17 +208,17 @@ test('preview denial preserves verified origin before resume and fails closed af
       const opening = f.h.value.resumeSession('B').catch(error => error); await flush();
       denied.reject(Error('403: denied')); await flush();
       hold.resolve(afterResume ? { messages: [] } : null);
-      assert.match((await opening).message, /authorization failed/); await flush();
+      assert.equal(await opening, null); await flush();
       assert.equal(f.h.value.selectedSessionId, null);
       assert.equal(f.h.value.selectionRetry, 'B');
-      assert.equal(f.h.value.unverifiedOwner, afterResume);
-      assert.equal(f.h.value.draft, afterResume ? '' : 'private A');
-      assert.equal(f.h.value.attachmentOwner === owner, !afterResume);
+      assert.equal(f.h.value.unverifiedOwner, true);
+      assert.equal(f.h.value.draft, '');
+      assert.notEqual(f.h.value.attachmentOwner, owner);
     } finally { hold.resolve(null); f.close(); }
   }
 });
 
-test('failed offline selection rebinds the verified origin and retains destination retry', async () => {
+test('denied selection cannot automatically rebind the prior owner', async () => {
   const f = fixture(); const lookup = deferred(); const rebound = deferred();
   try {
     await flush(); await f.h.value.resumeSession('same'); await flush();
@@ -229,10 +234,10 @@ test('failed offline selection rebinds the verified origin and retains destinati
     assert.equal(f.h.value.unverifiedOwner, true);
     await assert.rejects(f.h.value.sendMessage('draft A'));
     rebound.resolve({ session_id: 'same', stored_session_id: 'same' }); await flush();
-    assert.equal(f.h.value.state.storedSessionId, 'same');
-    assert.equal(f.h.value.draft, 'draft A');
+    assert.equal(f.h.value.state.storedSessionId, null);
+    assert.equal(f.h.value.draft, '');
     assert.equal(f.h.value.selectionRetry, 'B');
-    assert.equal(f.h.value.unverifiedOwner, false);
+    assert.equal(f.h.value.unverifiedOwner, true);
   } finally { lookup.resolve(null); rebound.resolve({ session_id: 'same', stored_session_id: 'same' }); f.close(); }
 });
 
@@ -367,6 +372,8 @@ test('missing stored identity does not prove reconnect ownership', async()=>{ co
 
 test('verified stored owner survives live rotation but conflicting identities detach', async()=>{ const f=fixture(); try { await flush(); await f.h.value.resumeSession('same'); await flush(); f.h.value.updateDraft('origin'); await flush(); const owner=f.h.value.attachmentOwner; f.a.sessions.resume=async()=>({session_id:'rotated',stored_session_id:'same',running:false}); await f.h.value.resumeSession('same',{reconnect:true}); await flush(); assert.equal(f.h.value.attachmentOwner,owner); assert.equal(f.h.value.draft,'origin'); f.a.sessions.resume=async()=>({session_id:'rotated',stored_session_id:'same',info:{stored_session_id:'other'},running:false}); await f.h.value.resumeSession('same',{reconnect:true}); await flush(); assert.notEqual(f.h.value.attachmentOwner,owner); assert.equal(f.h.value.draft,''); assert.equal(f.h.value.unverifiedOwner,true); } finally { f.close(); } });
 
+test('explicit stored identity rejects conflicting profile evidence', async()=>{ const f=fixture(); try { await flush(); f.h.value.selectProfile('b'); await flush(); f.b.sessions.resume=async()=>({session_id:'live',stored_session_id:'same',profile:'other'}); await f.h.value.resumeSession('same'); await flush(); assert.equal(f.h.value.unverifiedOwner,true); assert.equal(f.h.value.state.storedSessionId,null); } finally { f.close(); } });
+
 test('delayed origin screenshot cannot enter a destination submission', async()=>{ const f=fixture(); const read=deferred(); try { await flush(); await f.h.value.resumeSession('same'); await flush(); f.h.value.updateDraft('origin caption'); await flush(); const image=extractPastedImages({files:[new File(['origin bytes'],'image.png',{type:'image/png'})]}).files[0]; image.arrayBuffer=()=>read.promise; const calls=[]; f.a.prompt.submitImages=async(...args)=>calls.push(args); f.a.prompt.submit=async(...args)=>calls.push(args); const sending=f.h.value.sendMessage('origin caption',[image]).catch(e=>e); await flush(); f.a.sessions.resume=async()=>({session_id:'other-live',stored_session_id:'other',running:false}); await f.h.value.resumeSession('same',{reconnect:true}); await flush(); read.resolve(new TextEncoder().encode('origin bytes').buffer); await sending; await flush(); f.h.value.updateDraft('destination only'); await flush(); await f.h.value.sendMessage('destination only'); assert.deepEqual(calls,[['other-live','destination only']]); } finally { read.resolve(new ArrayBuffer(0)); f.close(); } });
 
 test('automatic tip changes owner and marked branch stays with origin', async()=>{ for (const marked of [false,true]) { const f=fixture(); try { await flush(); await f.h.value.resumeSession('same'); await flush(); f.h.value.updateDraft('origin'); await flush(); const owner=f.h.value.attachmentOwner; f.a.sessions.getLatestDescendant=async()=>({session_id:'tip'}); f.a.sessions.get=async id=>({model_config:marked && id==='tip'?{_delegate_from:'same'}:{},message_count:0}); await f.h.value.resumeSession('same',{reconnect:true}); await flush(); assert.equal(f.h.value.state.storedSessionId,marked?'same':'tip'); assert.equal(f.h.value.attachmentOwner===owner,marked); assert.equal(f.h.value.draft,marked?'origin':''); } finally {f.close();} } });
@@ -439,6 +446,12 @@ test('terminal before a flood of tool completions remains authoritative', async(
 test('new approval survives delayed history and stale resume prompt', async()=>{ const f=fixture(); const history=deferred(); try { await flush(); f.a.sessions.resume=async()=>({session_id:'same',stored_session_id:'same',pending_approval:{request_id:'old'}}); f.a.sessions.getMessages=()=>history.promise; const opening=f.h.value.resumeSession('same'); await flush(); emit(f.a,'approval.request',{request_id:'new'}); await flush(); history.resolve({messages:[]}); await opening; await flush(); assert.equal(f.h.value.state.approval?.request_id,'new'); } finally {history.resolve({messages:[]}); f.close();} });
 
 test('deleting the session during hydration releases switching', async()=>{const f=fixture(); const history=deferred(); try {await flush(); f.a.sessions.getMessages=()=>history.promise; const opening=f.h.value.resumeSession('same'); await flush(); await f.h.value.removeSession('same'); await flush(); history.resolve({messages:[]}); await opening; await flush(); assert.equal(f.h.value.sessionSwitching,false); f.h.value.updateDraft('editable'); await flush(); assert.equal(f.h.value.draft,'editable');} finally {history.resolve({messages:[]}); f.close();}});
+
+test('successful deletion fences a pending session before it binds', async()=>{const f=fixture(); const deletion=deferred(); const resume=deferred(); try {await flush(); await f.h.value.resumeSession('A'); await flush(); f.a.sessions.delete=()=>deletion.promise; const removing=f.h.value.removeSession('B'); f.a.sessions.resume=()=>resume.promise; const opening=f.h.value.resumeSession('B'); await flush(); deletion.resolve(); await removing; await flush(); resume.resolve({session_id:'B',stored_session_id:'B'}); await opening; await flush(); assert.notEqual(f.h.value.state.storedSessionId,'B'); assert.equal(f.h.value.sessionSwitching,false);} finally {deletion.resolve(); resume.resolve({}); f.close();}});
+
+test('failed switch does not restore its deleted origin', async()=>{const f=fixture(); const lookup=deferred(); try {await flush(); await f.h.value.resumeSession('same'); await flush(); f.a.sessions.getLatestDescendant=()=>lookup.promise; const opening=f.h.value.resumeSession('B').catch(()=>{}); await flush(); await f.h.value.removeSession('same'); lookup.reject(Error('offline')); await opening; await flush(); assert.notEqual(f.h.value.state.storedSessionId,'same'); assert.equal(f.h.value.sessionSwitching,false);} finally {lookup.resolve(null); f.close();}});
+
+test('failed deletion preserves the active draft and attachment owner', async()=>{const f=fixture(); try {await flush(); await f.h.value.resumeSession('same'); await flush(); f.h.value.updateDraft('keep'); await flush(); const owner=f.h.value.attachmentOwner; f.a.sessions.delete=async()=>{throw Error('refused');}; await assert.rejects(f.h.value.removeSession('same'),/refused/); await flush(); assert.equal(f.h.value.state.storedSessionId,'same'); assert.equal(f.h.value.draft,'keep'); assert.equal(f.h.value.attachmentIsCurrent(owner),true);} finally {f.close();}});
 
 test('unverified resume cannot seed a later created session from a hidden new draft', async()=>{const f=fixture(); try {await flush(); f.h.value.updateDraft('hidden'); await flush(); await f.h.value.resumeSession('same'); await flush(); f.a.sessions.resume=async()=>({session_id:'same'}); await f.h.value.resumeSession('same'); await flush(); f.a.sessions.create=async()=>({session_id:'C',stored_session_id:'C'}); await f.h.value.createSession(); await flush(); assert.equal(f.h.value.draft,'');} finally {f.close();}});
 
@@ -573,5 +586,196 @@ test('pre-bind scoped prompts are replayed only for the verified live session', 
       resume.resolve({session_id:'same',stored_session_id:'same'}); await opening; await flush();
       assert.equal(Boolean(f.h.value.state[type]),owner==='same',`${type} ${owner}`);
     } finally {resume.resolve({});f.close();}
+  }
+});
+
+
+test('cross-profile selection and new chat use the requested runtime', async () => {
+  const f = fixture(); const calls = [];
+  try {
+    await flush();
+    f.b.sessions.resume = async id => { calls.push(['resume', id]); return { session_id: id, stored_session_id: id }; };
+    f.b.sessions.create = async () => { calls.push(['create']); return { session_id: 'new-b', stored_session_id: 'new-b' }; };
+    f.h.value.selectProfile('b', 'chosen'); await flush();
+    assert.equal(f.h.value.profile, 'b');
+    assert.deepEqual(calls, [['resume', 'chosen']]);
+    assert.equal(f.h.value.state.storedSessionId, 'chosen');
+    f.h.value.selectProfile('', null, true); await flush();
+    assert.equal(f.h.value.profile, '');
+    f.h.value.selectProfile('b', null, true); await flush();
+    assert.deepEqual(calls, [['resume', 'chosen'], ['create']]);
+    assert.equal(f.h.value.state.storedSessionId, 'new-b');
+  } finally { f.close(); }
+});
+
+test('latest rapid cross-profile selection wins before a render', async () => {
+  const f = fixture(); const calls = [];
+  try {
+    await flush();
+    f.a.sessions.resume = async id => { calls.push(['a', id]); return { session_id: id, stored_session_id: id }; };
+    f.b.sessions.resume = async id => { calls.push(['b', id]); return { session_id: id, stored_session_id: id }; };
+    f.h.value.selectProfile('b', 'old');
+    f.h.value.selectProfile('', 'latest');
+    await flush();
+    assert.equal(f.h.value.profile, '');
+    assert.deepEqual(calls, [['a', 'latest']]);
+    assert.equal(f.h.value.state.storedSessionId, 'latest');
+  } finally { f.close(); }
+});
+
+
+test('verified hot history stays isolated across profiles with the same session id', async () => {
+  const f = fixture(); const row = deferred();
+  try {
+    await flush();
+    f.b.history = [{ id: 1, role: 'user', content: 'B question' }, { id: 2, role: 'assistant', content: 'B answer' }];
+    f.c.history = [{ id: 1, role: 'user', content: 'C question' }, { id: 2, role: 'assistant', content: 'C answer' }];
+    f.h.value.selectProfile('b', 'same'); await flush();
+    f.h.value.selectProfile('c', 'same'); await flush();
+    f.b.sessions.get = () => row.promise;
+    f.h.value.selectProfile('b', 'same'); await flush();
+    assert.deepEqual(f.h.value.transcriptPreview?.messages.map(m => m.content), ['B question', 'B answer']);
+    assert.equal(f.h.value.sessionSwitching, true);
+    await assert.rejects(f.h.value.sendMessage('blocked'));
+    row.resolve({ message_count: 2 }); await flush();
+    assert.equal(f.h.value.transcriptPreview, null);
+  } finally { row.resolve(null); f.close(); }
+});
+
+
+test('profile denial fences delayed default cache and requires fresh canonical retry', async () => {
+  const f = fixture(); const cached = deferred(); const history = deferred();
+  try {
+    await flush(); readCachedTranscript = () => cached.promise;
+    const opening = f.h.value.resumeSession('same'); await flush();
+    denyProfileAuthorization(''); await flush();
+    cached.resolve({ messages: [{ id: 1, role: 'assistant', content: 'denied cache' }] });
+    await opening; await flush();
+    assert.equal(f.h.value.transcriptPreview, null);
+    assert.equal(f.h.value.unverifiedOwner, true);
+    await assert.rejects(f.h.value.sendMessage('blocked'));
+    f.a.sessions.getMessages = () => history.promise;
+    const retry = f.h.value.resumeSession('same'); await flush();
+    assert.equal(f.h.value.transcriptPreview, null);
+    assert.equal(f.h.value.unverifiedOwner, true);
+    history.resolve({ messages: [{ id: 2, role: 'assistant', content: 'fresh history' }] });
+    await retry; await flush();
+    assert.equal(f.h.value.unverifiedOwner, false);
+    assert.deepEqual(f.h.value.state.messages.map(row => row.content), ['fresh history']);
+  } finally { cached.resolve(null); history.resolve({ messages: [] }); f.close(); }
+});
+
+test('current history denial never falls back to disk or RPC history', async () => {
+  const f = fixture();
+  try {
+    await flush();
+    readCachedTranscript = async () => ({ messages: [{ id: 1, role: 'assistant', content: 'disk secret' }] });
+    f.a.sessions.resume = async id => ({ session_id: id, stored_session_id: id, messages: [{ role: 'assistant', content: 'rpc secret' }] });
+    f.a.sessions.getMessages = async () => { throw Error('403: denied'); };
+    await f.h.value.resumeSession('same').catch(() => {}); await flush();
+    assert.equal(f.h.value.unverifiedOwner, true);
+    assert.equal(f.h.value.transcriptPreview, null);
+    assert.doesNotMatch(JSON.stringify(f.h.value.state.messages), /disk secret|rpc secret/);
+    await assert.rejects(f.h.value.sendMessage('blocked'));
+  } finally { f.close(); }
+});
+
+
+test('ordinary completion refreshes owned hot history for a profile return', async () => {
+  const f = fixture(); const held = deferred();
+  try {
+    await flush();
+    await f.h.value.resumeSession('same'); await flush();
+    await f.h.value.sendMessage('question'); await flush();
+    const rows = [{ id: 1, role: 'user', content: 'question' }, { id: 2, role: 'assistant', content: 'answer' }];
+    f.a.sessions.getMessages = async (_id, options = {}) => ({ messages: rows,
+      pagination: { limit: options.limit, offset: options.offset, order: 'oldest', returned: rows.length } });
+    emit(f.a, 'message.complete', { text: 'answer' }); await flush();
+    assert.ok(writtenTranscripts.some(([, id, data]) => id === 'same' && data.messages.some(row => row.content === 'answer')));
+    f.h.value.selectProfile('b', 'same'); await flush();
+    f.a.sessions.resume = () => held.promise;
+    f.h.value.selectProfile('', 'same'); await flush();
+    assert.deepEqual(f.h.value.transcriptPreview?.messages.map(row => row.content), ['question', 'answer']);
+  } finally { held.resolve({ session_id: 'same', stored_session_id: 'same' }); f.close(); }
+});
+
+test('ordinary completion cannot cache a delayed snapshot after denial or profile switch', async () => {
+  for (const interruption of ['denial', 'switch']) {
+    const f = fixture(); const held = deferred();
+    try {
+      await flush(); await f.h.value.resumeSession('same'); await flush();
+      await f.h.value.sendMessage('question'); await flush();
+      writtenTranscripts = [];
+      f.a.sessions.getMessages = () => held.promise;
+      emit(f.a, 'message.complete', { text: 'answer' }); await flush();
+      if (interruption === 'denial') denyProfileAuthorization('');
+      else f.h.value.selectProfile('b', 'same');
+      await flush();
+      held.resolve({ messages: [{ id: 1, role: 'assistant', content: 'stale' }], pagination: { limit: 500, offset: 0, order: 'oldest', returned: 1 } });
+      await flush();
+      assert.ok(!writtenTranscripts.some(([, , data]) => data.messages.some(row => row.content === 'stale')), interruption);
+    } finally { held.resolve({ messages: [] }); f.close(); }
+  }
+});
+
+test('mounted profile returns show bounded hot history before a delayed resume after two minutes', async () => {
+  const f = fixture(); const held = deferred(); const named = deferred(); const deleted = deferred(); const now = Date.now;
+  try {
+    await flush();
+    f.a.history = [{ id: 1, role: 'user', content: 'default question' }, { id: 2, role: 'assistant', content: 'default answer' }];
+    f.b.history = [{ id: 1, role: 'user', content: 'named question' }, { id: 2, role: 'assistant', content: 'named answer' }];
+    await f.h.value.resumeSession('same'); await flush();
+    f.h.value.selectProfile('b', 'same'); await flush();
+    Date.now = () => now() + 121000;
+    f.a.sessions.resume = () => held.promise;
+    f.a.sessions.getLatestMessages = async id => ({ session_id: id, profile: 'default', messages: [{ id: 3, role: 'assistant', content: 'new short answer' }] });
+    f.h.value.selectProfile('', 'same'); await flush();
+    assert.deepEqual(f.h.value.transcriptPreview?.messages.map(row => row.content), ['default question', 'default answer']);
+    assert.equal(f.h.value.sessionSwitching, true);
+    await assert.rejects(f.h.value.sendMessage('blocked'));
+    held.resolve({ session_id: 'same', stored_session_id: 'same' }); await flush();
+    assert.equal(f.h.value.transcriptPreview, null);
+    f.b.sessions.resume = () => named.promise;
+    f.h.value.selectProfile('b', 'same'); await flush();
+    assert.deepEqual(f.h.value.transcriptPreview?.messages.map(row => row.content), ['named question', 'named answer']);
+    named.resolve({ session_id: 'same', stored_session_id: 'same' }); await flush();
+    f.h.value.invalidateProfileSession('', 'same');
+    f.a.sessions.resume = () => deleted.promise;
+    f.h.value.selectProfile('', 'same'); await flush();
+    assert.equal(f.h.value.transcriptPreview, null);
+  } finally { Date.now = now; held.resolve({ session_id: 'same', stored_session_id: 'same' }); named.resolve({ session_id: 'same', stored_session_id: 'same' }); deleted.resolve({ session_id: 'same', stored_session_id: 'same' }); f.close(); }
+});
+
+test('a named default roster and unchanged owned disk transcript warm the reconnect preview', async () => {
+  const f = fixture(); const held = deferred();
+  try {
+    f.a.roster = [{ id: 'same', profile: 'default' }];
+    await flush();
+    const messages = [{ id: 1, role: 'user', content: 'disk question' }, { id: 2, role: 'assistant', content: 'disk answer' }];
+    readCachedTranscript = async () => ({ messages, canonicalCount: 2, lastMessageId: 2 });
+    syncDecision = 'skip';
+    await f.h.value.resumeSession('same'); await flush();
+    f.h.value.selectProfile('b'); await flush();
+    f.a.sessions.resume = () => held.promise;
+    f.h.value.selectProfile('', 'same'); await flush();
+    assert.deepEqual(f.h.value.transcriptPreview?.messages.map(row => row.content), ['disk question', 'disk answer']);
+  } finally { held.resolve({ session_id: 'same', stored_session_id: 'same' }); f.close(); }
+});
+
+
+for (const mode of ['create', 'switch']) test(`deleted origin cannot return after ${mode} connection failure`, async () => {
+  {
+    const f = fixture(); const connection = deferred();
+    try {
+      await flush(); await f.h.value.resumeSession('same'); await flush();
+      f.a.ensureConnected = () => connection.promise;
+      const first = mode === 'switch' ? f.h.value.resumeSession('B').catch(() => {}) : null;
+      await flush();
+      const pending = mode === 'switch' ? f.h.value.resumeSession('C').catch(() => {}) : f.h.value.createSession().catch(() => {});
+      await flush(); await f.h.value.removeSession('same'); await flush();
+      connection.reject(Error('offline')); await pending; if (first) await first; await flush();
+      assert.notEqual(f.h.value.state.storedSessionId, 'same', mode);
+      assert.equal(f.h.value.state.messages.length, 0, mode);
+    } finally { connection.resolve(); f.close(); }
   }
 });

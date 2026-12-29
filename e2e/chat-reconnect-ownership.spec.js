@@ -232,3 +232,38 @@ for (const input of ['touch', 'keyboard', 'desktop']) {
     await context.close();
   });
 }
+
+
+test('profile headers keep independent controls and restore search focus', async ({ page }) => {
+  const unexpected = await openFixture(page, { width: 1280, height: 800 });
+  const defaultSection = page.getByRole('region', { name: 'Default', exact: true });
+  const workSection = page.getByRole('region', { name: 'Work', exact: true });
+  const defaultToggle = defaultSection.getByRole('button', { name: 'Default', exact: true });
+  const workToggle = workSection.getByRole('button', { name: 'Work', exact: true });
+  const search = workSection.getByRole('button', { name: 'Search sessions' });
+  await search.click();
+  const input = workSection.getByRole('textbox', { name: 'Search sessions' });
+  await expect(input).toBeFocused();
+  await input.fill('work query');
+  await input.press('Escape');
+  await expect(input).toHaveCount(0);
+  await expect(search).toBeFocused();
+  await search.click();
+  await expect(input).toHaveValue('');
+  await defaultToggle.click();
+  await expect(defaultToggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(workToggle).toHaveAttribute('aria-expanded', 'true');
+  await workToggle.click();
+  await defaultToggle.click();
+  await expect(defaultToggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(workToggle).toHaveAttribute('aria-expanded', 'false');
+  await defaultSection.getByRole('button', { name: 'New chat' }).click();
+  await expect.poll(() => page.evaluate(() => window.fixture.calls.some(call => call.method === 'create' && call.profile === ''))).toBe(true);
+  await expect(page.getByLabel('Current profile')).toHaveText('Default');
+  await workToggle.click();
+  await workSection.getByRole('button', { name: 'New chat' }).click();
+  await expect.poll(() => page.evaluate(() => window.fixture.calls.some(call => call.method === 'create' && call.profile === 'Work'))).toBe(true);
+  await expect(page.getByLabel('Current profile')).toHaveText('Work');
+  await expect(defaultToggle).toHaveAttribute('aria-expanded', 'true');
+  expect(unexpected).toEqual([]);
+});
