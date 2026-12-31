@@ -1,4 +1,5 @@
 import { defaultCache } from '@serwist/next/worker';
+import { isChatPath } from './chatPath.js';
 import {
   Serwist,
   NetworkFirst,
@@ -21,8 +22,8 @@ const serwist = new Serwist({
       handler: new NetworkOnly(),
     },
     {
-      // Native chat page + bootstrap token must always be fresh.
-      matcher: /\/chat(\/.*)?$/i,
+      // Chat and the retired route redirect must always be fresh.
+      matcher: isChatPath,
       handler: new NetworkOnly(),
     },
     {

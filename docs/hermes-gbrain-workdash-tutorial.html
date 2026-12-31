@@ -475,7 +475,7 @@ curl -s -X POST http://127.0.0.1:9103/sync -H 'Content-Type: application/json' -
 # gbrain sync --repo ~/brain --yes &amp;&amp; gbrain embed --stale</code></pre>
 <ul class="checklist">
   <li><input type="checkbox" data-k="w1"><span><span class="en"><strong>Dashboard boots.</strong> <code class="inline">http://127.0.0.1:3003/</code> loads; kanban shows seeded vault notes after the indexer scan.</span><span class="zh"><strong>面板启动。</strong><code class="inline">http://127.0.0.1:3003/</code> 可打开；索引扫描后看板出现种子笔记。</span></span></li>
-  <li><input type="checkbox" data-k="w2"><span><span class="en"><strong>Native chat works.</strong> <code class="inline">/api/hermes/bootstrap</code> is configured; a /chat session answers via my custom model.</span><span class="zh"><strong>原生聊天可用。</strong><code class="inline">/api/hermes/bootstrap</code> 显示已配置；/chat 会话用我的自定义模型作答。</span></span></li>
+  <li><input type="checkbox" data-k="w2"><span><span class="en"><strong>Chat works.</strong> <code class="inline">/api/hermes/bootstrap</code> is configured; a /chat session answers via my custom model.</span><span class="zh"><strong>聊天可用。</strong><code class="inline">/api/hermes/bootstrap</code> 显示已配置；/chat 会话用我的自定义模型作答。</span></span></li>
   <li><input type="checkbox" data-k="w3"><span><span class="en"><strong>Index freshness chosen.</strong> Hook <code class="inline">POST :9103/sync → 202</code>, or deliberate manual sync.</span><span class="zh"><strong>新鲜度方案已定。</strong>钩子 <code class="inline">POST :9103/sync → 202</code>，或明确选择手动同步。</span></span></li>
 </ul>
 

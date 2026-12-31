@@ -3,6 +3,9 @@ import withSerwist from '@serwist/next';
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: 'standalone',
+  async redirects() {
+    return [{ source: '/chat-native', destination: '/chat', permanent: false }];
+  },
   serverExternalPackages: ['chokidar', 'gray-matter', '@prisma/client', 'pdfjs-dist'],
   async rewrites() {
     if (process.env.PERSONALDASH_LAB_MODE === 'true') return [];

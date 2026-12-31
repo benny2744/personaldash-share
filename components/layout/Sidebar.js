@@ -26,7 +26,7 @@ import { useMobileNav } from './MobileNavContext';
 
 const NAV_ITEMS = [
   { href: '/chat', label: 'Chat', icon: MessagesSquare },
-  { href: '/chat-native', label: 'Native Chat', icon: Bot },
+
   {
     href: '/opencode-frame',
     label: 'OpenCode',

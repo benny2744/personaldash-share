@@ -9,8 +9,7 @@ export default function AppShell({ children }) {
   const pathname = usePathname();
   const shellRef = useRef(null);
   const isCompactChat = pathname === '/chat' || pathname?.startsWith('/chat/');
-  const isChat = isCompactChat ||
-    pathname === '/chat-native' || pathname?.startsWith('/chat-native/');
+  const isChat = isCompactChat;
   const isHermesFrame = pathname === '/hermes-frame';
   const isOpencodeFrame = pathname === '/opencode-frame';
   const isTerminal = pathname === '/terminal';

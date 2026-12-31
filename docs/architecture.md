@@ -485,31 +485,14 @@ WorkDash is a PWA with offline support and push notifications.
 - `docker-entrypoint.sh` runs `prisma migrate deploy` before starting server
 - CORS headers configured in `next.config.mjs` for manifest, sw.js, and icons
 
-## Chat surfaces and Native Chat
+## Chat surface
 
 `/chat` is the React chat client over the Hermes gateway WebSocket
-(JSON-RPC) plus REST bootstrap. `/chat-native` is an optional alternative
-that mounts the Hermes desktop chat shell (`mountHermesChat`) directly in
-the browser:
+(JSON-RPC) plus REST bootstrap. The retired `/chat-native` route temporarily
+redirects to `/chat`, preserving query parameters.
 
-- `lib/hermes/nativeLoader.js` fetches
-  `/hermes/native-chat-assets/manifest.json` with `cache: 'no-store'` and
-  loads the versioned entry + hashed chunks published by
-  `scripts/publish-native-assets.sh`.
-- `lib/hermes/nativeMount.js` assembles mount options: gateway base
-  `/hermes`, the session token from `/api/hermes/bootstrap` (per-tab
-  `sessionStorage` grant, one-use WS tickets — the token never appears in
-  URLs), file adapters, and the tier catalog.
-- `lib/hermes/nativeFileLinks.js` maps transcript host paths under the
-  configured vault/exchange roots to same-origin dashboard URLs (files
-  preview drawer, download endpoints); traversal, hidden segments,
-  `Secrets/`, and query strings are rejected, and unmapped paths stay text.
-- `lib/hermes/nativeModelTiers.js` decorates the model picker with
-  `tier:*` rows mapped back to real provider/model pairs on selection.
-
-This surface depends on a specific Hermes backend version floor (patched
-`v0.23.1` or newer reviewed builds) and published shell assets — see
-[README → Native Chat compatibility floor](../README.md#native-chat-compatibility-floor).
+`lib/hermes/nativeFileLinks.js` remains shared by Files for mapping approved
+vault and exchange paths to dashboard previews and downloads.
 
 Chat messages also linkify bare host paths in prose
 (`lib/hermes/linkifyPaths.js` + `rehypeLinkify.js`, extension-aware for

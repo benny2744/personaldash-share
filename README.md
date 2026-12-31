@@ -4,10 +4,6 @@ A self-hosted workspace dashboard over a folder of Markdown notes:
 
 - **Chat** — talk to a [Hermes](https://github.com/hermes) agent gateway (sessions,
   work traces, voice input/output).
-- **Native Chat** — an optional chat page (`/chat-native`) that mounts the Hermes
-  desktop chat shell in the browser (host file links, tier rows, per-tab session
-  auth). Requires a specifically patched Hermes install — see
-  [Hermes compatibility](#hermes) below.
 - **DingTalk chat** — read and send DingTalk messages in the same chat UI
   (via the [`dws` CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-tool)).
 - **Calendar** — month/week views merging vault-dated tasks/meetings with a
@@ -119,36 +115,7 @@ chat catches up in place; sending waits until it has. A message whose outcome is
 unknown is never resent for you. Switching chats detaches staged files, which are
 held only in memory. See the [custom chat protocol](docs/custom-chat-protocol.md#reconnect-and-visible-history)
 for compatibility, ownership, and recovery details. These are Standard Chat
-requirements, separate from Native Chat below.
-
-#### Native Chat compatibility floor
-
-Native Chat does not work against an arbitrary Hermes install. The tested
-minimum is:
-
-1. **Dashboard backend: Hermes `v0.23.1` PLUS patch `0005`** from
-   [`docs/hermes-native/patches/`](docs/hermes-native/patches/) applied to the
-   Hermes checkout, with `HERMES_DASHBOARD_NATIVE_BROWSER=1` in the
-   dashboard's environment. **Stock, unpatched v0.23.1 is NOT sufficient** —
-   without the opt-in browser API surface (one-use socket tickets, browser
-   files, preferences, saved connections), the shell fails at boot. Patch
-   `0005` applies cleanly to the `v0.23.1` release tag; restart the dashboard
-   service after applying.
-2. **Shell bundle: built from Hermes upstream commit
-   `415fa335b4d98ecf00e29e88625bb478dc63fb67` with ALL SEVEN patches** in
-   [`docs/hermes-native/patches/`](docs/hermes-native/patches/) applied
-   (`git am` in filename order), using Node ≥ 26 and pnpm `12.15.0`. The
-   seven patches do **not** apply to the `v0.23.1` release tag, so the shell
-   cannot be built from the release. Publish the bundle with
-   `scripts/publish-native-assets.sh` into the Hermes instance's
-   `hermes_cli/web_dist/native-chat-assets/`.
-3. **Newer Hermes versions** require re-reviewing the series for conflicts,
-   re-running the test gates, and republishing the shell assets after every
-   Hermes upgrade (an upgrade rebuilds `web_dist` and wipes the published
-   assets).
-
-Full procedure — apply, build, publish, test gates: see
-[`docs/hermes-native/README.md`](docs/hermes-native/README.md).
+requirements. The retired `/chat-native` route redirects temporarily to `/chat`, preserving query parameters.
 
 ### Meetings audio pipeline (optional)
 

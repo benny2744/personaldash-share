@@ -50,6 +50,22 @@ const atEnd = async locator => (await distance(locator)) < 24;
 const times = (locator, phrase) => locator.evaluate((el, text) => el.innerText.split(text).length - 1, phrase);
 const callsTo = (gateway, method) => gateway.calls.filter(call => call.method === method);
 
+test('retired native chat redirects with query and standard chat still works', async ({ context, baseURL }) => {
+  const gateway = gatewayWith();
+  const view = await device({ context, baseURL }, gateway);
+  const response = await view.page.goto('/chat-native?from=bookmark&value=hello%20world');
+  const redirect = await response.request().redirectedFrom()?.response();
+  expect(redirect?.status()).toBe(307);
+  await expect(view.page).toHaveURL(/\/chat\?from=bookmark&value=hello(?:%20|\+)world$/);
+  await expect(view.page.locator('a[href="/chat-native"]')).toHaveCount(0);
+  await view.ready();
+  await view.send('Standard chat after redirect');
+  gateway.chats.alpha.write('Standard reply.');
+  gateway.chats.alpha.finish();
+  await expect(view.transcript).toContainText('Standard reply.');
+  expect(callsTo(gateway, 'prompt.submit')).toHaveLength(1);
+});
+
 test('a connection lost mid-answer comes back with every word and child once', async ({ context, baseURL }) => {
   const gateway = gatewayWith();
   const { alpha } = gateway.chats;
