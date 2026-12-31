@@ -45,7 +45,7 @@ export function useProfileSectionRefresh(active, { setQuery, refreshSessions, re
  * Session list/search/CRUD state for the Hermes chat workspace.
  *
  * Owns only the sidebar-facing list lifecycle; the active-session state and
- * its reducer stay in useHermesChat. The active-session side effects of
+ * its reducer stay in useChat. The active-session side effects of
  * rename/delete (reducer updates when the current session is affected) are
  * layered on by the facade.
  */
@@ -61,6 +61,7 @@ export function useHermesSessions({
   onSessionDeleted,
   getDeletionGeneration,
   canPrefetch,
+  prefetchPaused,
 }) {
   const [sessions, setSessions] = useState([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -78,10 +79,6 @@ export function useHermesSessions({
   const listAliveRef = useRef(false);
   const initialListRef = useRef(null);
   const prefetchFlightsRef = useRef(new Map());
-  const prefetchWritesRef = useRef(new Map());
-  const waitForPrefetchWrite = useCallback(async (sessionId) => {
-    await prefetchWritesRef.current.get(JSON.stringify([profile, sessionId]))?.catch(() => {});
-  }, [profile]);
   const runtimeRef = useRef(runtime);
   const profileRef = useRef(profile);
   const pinnedIdsRef = useRef(pinnedIds);
@@ -136,7 +133,8 @@ export function useHermesSessions({
             excludeIds: activeSessionIdsRef.current?.() || [],
           });
           for (const row of targets) {
-            if (!isCurrent()) return;
+            // The next list refresh starts again; one already on its way is kept.
+            if (!isCurrent() || prefetchPaused?.()) return;
             const sessionId =
               row?.session_id || row?.id || (typeof row === 'string' ? row : null);
             if (!sessionId || activeSessionIdsRef.current?.().includes(sessionId)) continue;
@@ -151,7 +149,7 @@ export function useHermesSessions({
               );
               if (!stillCurrent()) continue;
               if (!transcriptNeedsPrefetch(cached, row)) {
-                onPrefetchSnapshot?.(sessionId, cached.messages, cached.title, reqRuntime, reqProfile);
+                onPrefetchSnapshot?.(sessionId, cached.messages, cached.title, reqRuntime, reqProfile, cached.hasMore);
                 continue;
               }
               if (prefetchFlightsRef.current.has(key)) continue;
@@ -163,13 +161,7 @@ export function useHermesSessions({
                 store: cacheStore(),
                 profile: reqProfile,
                 isCurrent: stillCurrent,
-                onWrite: (write) => {
-                  prefetchWritesRef.current.set(key, write);
-                  void write.finally(() => {
-                    if (prefetchWritesRef.current.get(key) === write) prefetchWritesRef.current.delete(key);
-                  }).catch(() => {});
-                },
-                onSnapshot: (messages, title, servingProfile) => onPrefetchSnapshot?.(sessionId, messages, title, reqRuntime, reqProfile, servingProfile),
+                onSnapshot: (messages, title, hasMore) => onPrefetchSnapshot?.(sessionId, messages, title, reqRuntime, reqProfile, hasMore),
               });
               prefetchFlightsRef.current.set(key, flight);
               try { await flight; } finally {
@@ -187,7 +179,7 @@ export function useHermesSessions({
         PREFETCH_DELAY_MS,
       );
     },
-    [cacheStore, profile, runtime, onPrefetchSnapshot, canPrefetch, onAuthorizationFailure, getDeletionGeneration],
+    [cacheStore, profile, runtime, onPrefetchSnapshot, canPrefetch, prefetchPaused, onAuthorizationFailure, getDeletionGeneration],
   );
 
   useEffect(() => subscribeAuthorizationDenial((deniedProfile) => {
@@ -457,7 +449,6 @@ export function useHermesSessions({
 
   return {
     sessions,
-    waitForPrefetchWrite,
     startInitialList,
     sessionsLoading,
     sessionsError,

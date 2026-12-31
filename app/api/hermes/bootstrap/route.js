@@ -34,6 +34,7 @@ export async function GET() {
       wsPath: `${config.basePath}/api/ws`,
       authRequired: false,
       dashboardUrl: config.dashboardUrl,
+      historyRewrite: config.historyRewrite,
     },
     {
       headers: {

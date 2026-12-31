@@ -1,5 +1,7 @@
 # Custom chat gateway command contract
 
+The chat workspace uses `hooks/useChat.js` and `lib/hermes/chat/`.
+
 Source inspection of Hermes runtime `69a6ac4d5f` (not a live capability probe):
 `hermes_cli/web_server.py` mounts `web_routers/chat_ws.py` at `/api/ws`;
 that route calls `tui_gateway.ws.handle_ws`. Its request dispatcher uses the
@@ -41,9 +43,8 @@ If a session or profile switch supersedes an in-flight submission, its files are
 not moved to the new view; reattach them if needed. Notices are local,
 not transcript rows. The status strip shows available connection, session,
 submission, attachment, waiting and tool information without estimating progress.
-A manual selection can show a recent saved answer while the live session is being resolved. It is passive Markdown: links, images, and task inputs are not interactive, and raw HTML is skipped. Keep reading retains that view after loading; Jump to live returns to the reconciled transcript. A failed selection offers a retry for the selected chat. A manual resume may also show an inert, normalized cached transcript after the live and stored owner are verified. The cache owner version, profile and session must match; neither preview enters reducer history. Cache and session metadata reads overlap, while events, connection or ownership changes, errors and reconciliation discard the cached preview. A verified reconnect may show a scrollable, read-only in-memory history tail while reconciliation runs. Default and named profile entries require a verified profile catalog, an authenticated roster and identity-verified history. They are keyed by profile and stored session ID and bounded by least-recently-used eviction to eight entries, 50 text messages and 256 KiB per entry, without a short time expiry. The full passive tail appears before binding on a return visit and remains visible while a newer short answer is fetched. Entries live only for the mounted chat and are invalidated on denial, roster removal or deletion, including deletion from an inactive profile. The composer remains disabled until reconciliation completes and the owning draft is restored, and while a recent answer is retained.
-Superseded switches cannot unlock a newer switch; editing resumes independently
-of any subsequent prompt acknowledgement.
+A selected chat shows a saved copy or a light preview while Hermes confirms it,
+and is read-only until then (see [Saved history](#saved-history-before-verification)).
 Work events update a local last-progress timestamp; usage ticks and heartbeats do
 not. Elapsed time is local, and 30 seconds of silence is informational, not a
 failure. `status.update` kinds `compacting`/`compressing` activate compaction
@@ -72,10 +73,10 @@ with its revision, generation and a request UUID. Missing or malformed snapshots
 fail closed. A possibly committed write keeps its identity for a later explicit
 retry of the same principal, profile, session and payload; explicit rejection is
 surfaced without automatic retry. This does not bypass the backend owner guard.
-A failed current session switch restores its prior view and draft; a stale
-failure cannot roll back a newer switch. A completed binding is retained if only
-the sidebar refresh fails. Rendered browser and live backend acceptance are
-separate from offline tests.
+Selecting another chat replaces the open chat object, so a failed open does not
+restore a prior chat over a newer selection. The failed chat can be retried
+explicitly without replaying a message or mutation. Sidebar refresh failures do
+not undo a successful binding.
 
 ## Work and usage presentation
 
@@ -114,40 +115,41 @@ Alex accepted the measured performance tradeoff. Production integration `dc607c8
 
 ## Busy input
 
-During a running turn the composer offers text-only **Queue next**, **Steer current**, and **Stop**. Enter queues; Shift+Enter inserts a newline, and composition and command-palette selection take precedence. Staged or processing files, active voice, prompts, offline or switching states and unsafe slash commands block busy input without consuming the draft or files. Stop interrupts the current turn and may discard backend-pending queued input; it does not disarm later-turn refresh tracking. The frozen 76e candidate passed the integrated real-Hermes core and busy/discovery browser checks. Measured performance was explicitly accepted by Alex. Production integration `dc607c8` is deployed; origin smoke did not exercise paid-model send, queue, steer or stop end to end. See `dev-log.md` for evidence and remaining limits.
+During a running turn the composer offers text-only **Queue next**, **Steer
+current**, and **Stop**. Enter queues; Shift+Enter inserts a newline. Composition
+and command-palette selection take precedence. Staged or processing files,
+active voice, prompts, offline or switching states and unsafe slash commands
+block busy input without consuming the draft or files.
 
+`eligibleBusyInput` (`lib/hermes/busyInput.js`) checks the actual composer
+context; `useChat` checks the open chat again before issuing one RPC. Queue uses
+`prompt.submit` with `queued: true`; steer uses `session.steer`. Explicit
+refusals leave the draft intact. An accepted or ambiguous result consumes only
+the unchanged draft that was submitted. An acknowledgement is not proof of
+delivery or of order. Stop interrupts the current turn; the gateway can discard
+its pending input. There is no automatic resend.
 
-### Internal guarded canonical history refresh
+RPC server errors remain `Error` instances with their existing message and
+expose the server `code` and `data` when supplied. This does not classify errors
+or retry requests.
 
-`history.canonical` accepts `{source: 'rest', complete: true, messages, liveSessionId, storedSessionId, expectedActiveTurnId}` only when the caller obtained a complete authoritative REST snapshot for those captured bindings. The reducer checks the bindings and turn again at dispatch time, refuses switches, running/streaming work and blocking prompts or unfinished tools, validates strictly increasing positive safe-integer row IDs and retains the existing canonical prefix unchanged. A rejected action returns the original state. An identity-covered accepted idle action replaces transcript and history-derived tools; a cache-only acceptance preserves observed live messages and tools without falsely sealing them. Both record their receipt; unrelated status, prompt, connection and usage fields remain intact. IDs and content must be genuine REST rows, never fabricated from gateway data. The hook connects this action to bounded idle REST fetching and caches only after an accepted matching receipt.
+### Edit and regenerate
 
-The optional `history.canonical` `commitToken` is a nonblank string supplied by the frontend caller. An accepted action records `canonicalRefreshReceipt` with the unchanged token and the current live session, stored session and expected active turn; an accepted action without a valid token sets it to null. A rejected action leaves the state and any previous receipt untouched. This is an internal frontend reducer commit acknowledgement, not a backend admission ID or a canonical message; the idle coordinator supplies it, but the hook verifies its receipt before caching.
+Editing one of your messages, or regenerating the latest answer, replaces Hermes history from that message on. Both are off until the server environment sets `HERMES_CHAT_HISTORY_REWRITE=1`. Without it the bootstrap response reports `historyRewrite: false`, the controls are hidden, and the runtime refuses any `prompt.submit` that carries a `truncate_*` or `confirm_*` field.
 
-The existing 2-second completion cache flush captures runtime, profile, profile and session generations, and live/stored session IDs when scheduled. Before writing it checks those against the current view and refuses an in-flight switch or missing captured session binding. It writes only a fully canonical, idle, unblocked current view with positive row IDs and no cache-only receipt, under the captured profile and stored ID; otherwise it skips the flush rather than overwrite a newer raw REST cache with a partial prefix. This guard is separate from the idle canonical coordinator.
+Turn it on only after checking your gateway with a disposable chat: edit an earlier message and confirm that the stored history is cut at that message, with nothing appended after the old turns. A gateway may ignore fields it does not know and run the text as a new turn. Some Hermes session modes refuse the fields instead, which leaves history unchanged and shows the refusal.
 
-After a terminal turn is hydrated, a late same-terminal `message.complete` body is ignored rather than creating a duplicate provisional row. A matching completion signals another authoritative refresh when eligible, without replaying user input; owner and binding guards apply before persisting real REST rows. Gateway events lack reliable wire turn identity, so a late A completion after B starts cannot safely be identified as A; this action does not solve that ambiguity. Normal resume `history.loaded` remains a separate full-reset operation.
+Both use `prompt.submit` with `truncate_before_row_id` set to your message's stored row ID and `confirm_truncate`. `confirm_deep_truncate` is added when later exchanges are dropped and `confirm_empty_truncate` when the first message is replaced. A send's receipt supplies `user_row_id`; history supplies it after a reload. **Edit message** is offered on your messages and **Regenerate answer** on the latest answer only.
 
-RPC server errors remain `Error` instances with their existing message and explicitly expose server `code` and `data` (including `data.reason`) when supplied. Transport errors need not have either field; this does not classify errors or retry requests.
+Both are hidden while Hermes is working or the chat is not bound, for rows without a stored ID, and for messages that carried an image, which a text resend would drop. A message that Hermes stored in a different form from what you typed (a skill command or attached files) can be regenerated but not edited until the chat is reopened. The editor leaves the composer draft alone. When later exchanges would be dropped, a second tap is required; the warning states how many and that completed files and actions are not undone.
 
+Hermes may only warn about deep cuts, so the client is the gate. Before submitting, it refuses in these cases and reloads where it can:
 
-### Guarded busy input
+- Compression has continued the chat under a new session ID.
+- The target is gone from stored history.
+- A later message of yours is stored but not on screen, for example after another device continued the chat. This is judged by position in history, not by row ID.
 
-`useHermesChat` exposes internal `queueMessage(text, context)`, `steerMessage(text, context)`, and generation-owned `busySubmitting`; the composer invokes these using actual attachment, voice and availability context. The hook stages a canonical-scope marker and refreshes when the owned session is eligible; an RPC failure does not itself clear the marker. `lib/hermes/busyInput.js` gates text-only input, captures submission ownership metadata, and makes at most one queue or steer RPC. An acknowledgement is not delivery, ordering, or a queue-count guarantee; ambiguous outcomes require checking the chat before sending again. It does not retry or reconcile canonical transcript state.
-
-
-### Pure canonical REST snapshot helper
-
-`fetchCanonicalRestSnapshot({ storedSessionId, profile, fetchMessages, isCurrent, limit, maxPages, maxRows })` reads oldest-first pages with explicit limit 500 and offsets. Only limit 500 is accepted; defaults cap the read at 100 pages and 50,000 rows. A short page proves the end under the current dashboard REST pagination and 1:1 projection contract. An exact full page at a cap remains incomplete. The helper validates stable session and owner, page metadata and ordered row IDs; an empty profile learns the owner from the first page. It returns raw messages only for a complete, current snapshot; invalid, incomplete, stale and error results contain no messages. A session-ID mismatch is not rebound. This helper does not update cache or UI, retry, or resume; the idle coordinator uses it in the chat flow.
-
-### Idle canonical refresh coordinator
-`createIdleCanonicalRefresh` reacts only to external signals and fetches a bounded, validated REST snapshot for an idle, still-owned marker and turn. It coalesces signals during a flight, invalidates stale or disposed flights, and emits a reducer action with a frontend-only commit token. The hook confirms the actual reducer receipt and current ownership before caching raw rows; it clears the marker only after a successful still-current write. It does not retry errors on its own or invoke input RPCs.
-
-### Queue refresh and persistence limits
-
-An accepted or uncertain Queue arms event-driven, owner-generation-scoped refreshes on subsequent completions; a later Steer or Stop does not disarm it. Tracking continues until the owner or generation boundary, on later genuine eligible completions or other explicit owned signals. The legacy gateway does not correlate queued input with turn IDs, so this is not an exact-delivery guarantee. Refreshes are bounded and do not poll or replay input. Explicit Queue and Steer refusals preserve the draft; accepted and unknown outcomes consume the submitted draft while preserving newer edits. Unknown outcomes require checking before resending.
-
-A complete validated REST snapshot can receive a cache-only receipt when live messages or tools cannot be proven covered by backend IDs. Only raw REST rows enter that cache; observed live rows and tools remain visible until an explicit saved-history reopen and are not sealed or rebound by text matching. Persistence is best effort, not proof of durability; explicit reopening uses canonical stored history and may therefore lack never-persisted warnings or other live observations.
-
+If Hermes cannot be asked, nothing is submitted. Rows are removed only after Hermes accepts. A refusal changes nothing and keeps the edited text. A lost or unreadable reply reloads stored history and is never resent. After a replacement or an unknown result, the chat's memory and IndexedDB transcript copies are discarded. Artifacts and to-dos from replaced turns stay in the workspace panel.
 
 ### Chat status indicators
 
@@ -161,36 +163,86 @@ Collector freshness and producer health are separate. Cached snapshots are expli
 
 **CHAT-01.** After reconnect, scope replay to the current session and profile. Keep recovered child work visible even when its parent turn or tool is unknown. Preserve the distinction between transient roster activity and durable transcript rows through grouping and display. Verify both the state transition and what the transcript consumer receives. Only confirmed canonical history belongs in the persistent history cache.
 
+One chat object owns the selected profile, stored session ID, live binding and
+timeline. Selecting a different chat disposes that object; late reads, retries
+and events cannot change its successor. `resolveResumeTarget` checks
+continuation candidates before `session.resume` attaches with messages omitted.
+A binding requires a live ID and a consistent stored ID, or matching
+`session_key` and `resumed` fields when no stored ID is supplied. Profile names
+in the reply must match the selected profile. REST history pages must name the
+stored owner and a serving profile; a named profile must match, and every page
+must agree. Message rows may belong to compression ancestors and row IDs need
+not increase across those boundaries. Identity and continuity are never
+inferred from message text.
+
+`sync()` is the one catch-up path for opening, reconnecting, gaps, new or
+finished turns and uncertain writes. It replays `session.events.since` after the
+last sequence seen for the live binding. Duplicate events are ignored, events
+that arrive during replay are held, and a new log epoch or truncated replay
+restarts from the start of the log. If the gateway has no event log, the client
+uses REST history and the resume snapshot. User input is never replayed. A
+terminal receipt's `persisted_turn` supplies the stored row IDs that replace the
+corresponding live output. If Hermes reports idle after a restart but did not
+save an acknowledged message, the client marks its outcome unknown. Voice reads
+the saved answer to its own submission, not the latest assistant message.
+
+Subagent details are recovered with `subagent.list` for the bound live ID.
+Replay or roster data can show work without a known parent; neither is written
+into the durable history cache. Live artifacts and to-dos survive a reconnect of
+the same chat but are not restored from a saved copy after a reload. Unknown
+server requests remain unclaimed.
+
+### Saved history before verification
+
+A memory or IndexedDB copy for the same profile can appear immediately, labelled
+**Saved history · checking for updates**. Without one, the client can show a
+light preview while it fetches the latest 32 rows. Older rows are then loaded,
+up to 500 displayed rows. Copies contain REST rows, never partial streams. The
+last ten copies are kept in memory, and recent inactive chats can be fetched
+ahead once the open chat has settled. Older entries without a matching profile
+and session owner are ignored. The launch profile and a named `default` profile
+use distinct cache namespaces.
+
+A reconnect keeps the current transcript on screen while the client catches up.
+The message box stays usable, but sending waits for a verified binding and a
+completed catch-up. A 401 or 403 from history, the session list or bootstrap
+deletes that profile's copies, forgets its last chat and disables its composer
+until a chat is reopened and its history is read back. Other profiles are not
+affected. Offline copies remain readable until the server next refuses a
+request.
+
+### Reopening after a reload
+
+The last chat is remembered per profile once it has been opened, or once the
+first message of a new chat is accepted. **New chat** forgets it. Before
+resuming a remembered ID the client checks that it still exists; a 404 forgets
+it instead of creating an empty session. Reopening does not wait for the session
+list, and a manual selection wins over it. A browser `online` event reconnects
+the socket without reloading the page.
+
 ### Startup recovery
 
 The chat retries bootstrap and gateway connection failures with capped reconnect backoff, including failures before a socket exists. Bootstrap requests abort after 10 seconds. A successful initial retry runs the normal profile and sidebar initialization; profile switches and unmounts invalidate the old connection attempt and retry timer. Session ownership and readiness checks still govern composer availability.
 
-Startup reconnects coalesce a retry that fires while initialization or session resume is still in flight; the retry is discarded after recovery or profile cleanup. Automatic recent-session reopening yields to an explicit session selection or creation made during either list refresh.
-
 ### Screenshot turns and session preferences
 
-Pasted PNG, JPEG and WebP screenshots are staged with the draft. If a turn contains a pasted image, all images in that turn are encoded together and sent once with `prompt.submit_images`; the gateway must acknowledge `streaming`. Unsupported gateways and definite pre-turn rejections, including image RPC codes 4009, 4121, 5027, 4017 and 4018, preserve the editable draft and attachments. Missing or ambiguous acknowledgements, and failures after observed turn activity (including tool completion), retain the submitted evidence and consume the submitted draft and attachments to avoid duplicate sends. Check the conversation before manually retrying an unknown outcome. No failure falls back to staged image delivery or retries automatically. A turn without pasted images retains the existing picker and `image.attach_bytes` behavior. Mixed turns reject unsupported or oversized images before sending; pasted image selection errors must be dismissed before sending. Image bytes are limited to 10 MiB per turn on the turn-bound path. Session/profile changes invalidate attachment ownership; completion of an old operation cannot restage files in the new composer.
+Pasted PNG, JPEG and WebP screenshots are staged with the draft. If a turn
+contains a pasted image, all images in that turn are encoded together and sent
+once with `prompt.submit_images`; the gateway must acknowledge `streaming`.
+Unsupported gateways and definite pre-turn rejections, including image RPC codes
+4009, 4121, 5027, 4017 and 4018, keep the draft and attachments editable. A
+missing or ambiguous acknowledgement consumes them and asks the user to check
+the conversation before retrying. There is no fallback to staged delivery and no
+automatic retry. A turn without pasted images uses `image.attach_bytes` for
+picked images and then `prompt.submit`; it is refused if the live session
+changes in between. Mixed turns reject unsupported or oversized images before
+sending. Pasted image selection errors must be dismissed before sending. Image
+bytes are limited to 10 MiB per turn on the turn-bound path.
 
-A rejected auto-created turn moves its unchanged new-chat draft to the created session; later edits remain separate. Pending sends, queues, and steers retain ownership across a reconnect to the same logical session and settle after the binding is confirmed. Profile changes, deletion, and different sessions invalidate that ownership.
-
-After a successful deletion, the owning profile's draft and cached transcript are cleared, pending opens and older roster responses are fenced, and a deleted switch origin cannot be restored. Confirmed deletion also invalidates matching captured rollback snapshots, including pending creates and superseded switches, and notifies every mounted list for that exact profile to discard older requests and remove the row. A failed deletion leaves the existing chat and draft intact. A subsequently created session can use the same ID. Authorization denial is scoped to the exact profile key: the launch profile and a named profile called `default` are distinct, and denial fences their respective pending list and history work independently.
+Drafts are stored per profile and session ID, and a new chat's draft moves to the
+session created for it. Files are held only in memory. Switching chats detaches
+them with a notice, and completion of an older operation cannot restage files in
+the new composer. Deleting a chat removes its draft and cached history and drops
+list responses and prefetches that were already in flight.
 
 A new chat uses the selected profile's model and reasoning defaults unless the user explicitly chooses an override. Optional reasoning changes on a bound idle session use `config.set` and update the displayed value only when the gateway acknowledges the same key and value for the still-owned session. Unsupported or unreported reasoning remains unavailable. Synthetic tests exercise these contracts; they do not establish gateway support.
-
-Draft consumption is scoped to the originating profile, session and draft revision. In-memory draft ownership remains authoritative when browser storage is stale or unavailable. Late completions of known earlier tools cannot count as evidence for a new submission. Unknown submission outcomes leave the visible conversation evidence in place, release the provisional busy state, and require inspection before retrying. Paste errors have their own dismissible warning and continue to block send, queue and steer while later file operations finish.
-
-On same-session reconnect, observed rows and tools are retained by their existing IDs, including events received while history is loading. Saved messages and uncorrelated provisional observations are shown separately as unverified earlier activity; matching captions or assistant prefixes do not establish identity. Repeated refreshes retain one copy of each observation and only authoritative REST rows are cached. The gateway does not provide a reliable correlation between these observations and saved rows, so the user should inspect the conversation before retrying. A verified live-ID rotation updates event routing while each in-flight RPC keeps its original destination. Switching to another session or profile does not carry these observations. Known older tools may complete on their original turn without serving as evidence for a new submission. Drafts are stored per profile and session, and a newly created session consumes the originating new-chat draft on acceptance or an unknown outcome while preserving later edits.
-
-A resumed session retains the previous composer only when the stored owner is verified as the same session. Verification accepts an explicit nonconflicting stored ID with no conflicting profile evidence, or the cold resume contract: a live ID and matching explicit `session_key` and `resumed` target, with no conflicting known owner or profile. A different or unverified identity detaches staged attachments; the origin text draft remains under its original profile and session. If identity is missing or conflicting, retry opening the session or start a new chat. Files are held only in memory and must be reattached after detachment. Transcript cache entries carry a profile and stored-session owner; older entries and aliases without matching ownership are ignored and fetched again. Session lists are fetched from the service rather than restored from disk. The launch default and a named `default` profile use distinct encoded cache namespaces; ambiguous older namespaces are treated as misses.
-
-During resume, hydration is fenced by the active profile, verified stored owner, transition, connection lifecycle and a local event watermark. A bounded pre-bind buffer retains at most 128 observations, with terminal observations prioritized; accepted post-bind events stay in the reducer projection without rerunning gateway side effects. If the limit is exceeded, the client makes at most one additional full canonical fetch and displays a recovery notice even if that fetch fails. The notice and unverified observations are separate from the normal transcript and cannot be replayed. A newer session or connection invalidates the pending hydration. This does not establish identity between live output and saved rows.
-
-Create responses require explicit nonconflicting live and stored IDs. Resume requires an explicit live ID and either a nonconflicting stored ID or the cold resume pair described above; a live or requested ID alone is not a stored-owner fallback. Once a resume RPC has been issued, a failed or interrupted binding detaches the view and blocks submission until a verified bind or clean creation. A close during the earlier descendant lookup retains the last verified retry target. Session-mutating events require a top-level `session_id`: the gateway client passes the event's `frame.params` through unchanged. Unscoped events are discarded because they cannot be attributed safely. Pre-bind overflow also prioritizes tool starts as well as completions, within the same bounded buffer. Compatibility with gateways that omit these identities requires separate verification.
-
-An explicit creation from an existing session starts with an empty draft; it does not inherit a hidden new-chat draft. Creation from the new-chat view hands off its draft, and acknowledgements consume only the submitted revision so later edits remain owned by their session.
-
-Transcript REST responses are consumed only when the envelope identifies the requested stored session and a nonempty serving profile. A named profile must match; the default profile accepts the returned serving name, which must remain stable across all pages, probes, fallback reads and any overflow refetch in the same hydration. Message rows may belong to compression ancestors, so row session IDs do not establish ownership. Missing or conflicting envelope identity fails closed and cannot trigger cache or RPC fallback; ordinary transport failures may still use the already scoped cache or the projection from a verified resume binding.
-
-A current 401 or 403 from session history or its roster invalidates cached history and the active composer for that profile, including the default profile. A retry must retrieve fresh, identity-verified history before cached content or sending is enabled again. Late responses from superseded requests cannot revoke a newer view.
-
-Authorization state uses the exact runtime profile key: the launch profile uses the empty key, while a distinct profile named `default` uses `default`. The profile catalog maps its `isDefault` row to the launch key, including when that row is named `default`.

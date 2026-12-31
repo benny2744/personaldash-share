@@ -6,6 +6,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { useSearchParams } from 'next/navigation';
 import {
@@ -28,56 +29,25 @@ import PromptDialogs from './PromptDialogs';
 import ModelSwitchDialog from './ModelSwitchDialog';
 import SessionSidebar from './SessionSidebar';
 import Transcript from './Transcript';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import RecoveryPanel from './RecoveryPanel';
 import WorkspacePanel from './WorkspacePanel';
 import { selectDisplayStatus, formatChatTitle, createTitleOwner } from '@/lib/hermes/displayStatus';
 import { useHermesTaskStatus } from '@/hooks/useHermesTaskStatus';
 import { nativeActivityStatus } from '@/lib/hermes/nativeActivity';
 import { sessionTaskStatus } from '@/lib/hermes/taskStatusProjection';
 
-const passiveMarkdown = {
-  a: ({ children }) => <span>{children}</span>,
-  img: ({ alt }) => <span>{alt || '[image]'}</span>,
-  input: () => null,
-};
-
-function CachedHistory({ preview }) {
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <div data-layout="chat-session-header" className="flex min-h-8 shrink-0 items-center border-b border-[var(--border)] px-4 text-sm font-semibold">{preview.title || 'Hermes Chat'}</div>
-    <div role="status" className="border-b border-[var(--border)] px-4 py-1 text-xs text-[var(--muted-foreground)]">Cached preview · checking history</div>
-    <div aria-label="Cached history preview" className="chat-markdown chat-prose min-h-0 flex-1 overflow-y-auto break-words px-4 pb-3 text-sm [overflow-wrap:anywhere]">
-      {preview.messages.filter(message => message.role === 'user' || message.role === 'assistant').map((message, index) => <article key={index}>
-        <div className="mt-3 font-semibold">{message.role === 'user' ? 'You' : 'Assistant'}</div>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={passiveMarkdown}>{typeof message.content === 'string' ? message.content : ''}</ReactMarkdown>
-      </article>)}
-    </div>
-  </div>;
+const EMPTY = [];
+const PHONE_QUERY = '(max-width: 767px)';
+function subscribePhone(onChange) {
+  const media = window.matchMedia(PHONE_QUERY);
+  media.addEventListener('change', onChange);
+  return () => media.removeEventListener('change', onChange);
 }
-
-function RecentAnswer({ answer, kept, onKeep, onJump }) {
-  const pointerKept = useRef(false);
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <div className="shrink-0 px-4 pt-2 text-xs">
-      <p role="status">{kept ? 'Reading saved answer' : 'Recent answer · checking history'}</p>
-      <button type="button" className="py-1 underline" onPointerDown={() => { if (!kept) { pointerKept.current = true; onKeep(); } }} onClick={() => { if (pointerKept.current) pointerKept.current = false; else if (kept) onJump(); else onKeep(); }}>{kept ? 'Jump to live' : 'Keep reading'}</button>
-    </div>
-    <div aria-label="Recent history preview" className="chat-markdown chat-prose min-h-0 flex-1 overflow-y-auto break-words px-4 pb-3 text-sm [overflow-wrap:anywhere]">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={passiveMarkdown}>{answer.content || ''}</ReactMarkdown>
-    </div>
-  </div>;
-}
+const phoneSnapshot = () => window.matchMedia(PHONE_QUERY).matches;
+const serverPhoneSnapshot = () => false;
 
 export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], labMode = false }) {
-  const [reading, setReading] = useState(null);
+  const isPhone = useSyncExternalStore(subscribePhone, phoneSnapshot, serverPhoneSnapshot);
   const selectedId = chat.selectedSessionId;
-  const preBind = Boolean(chat.state.switching);
-  const boundSelection = Boolean(chat.state.storedSessionId);
-  const previewAllowed = !chat.unverifiedOwner && !chat.bootstrapError && !chat.state.error && ['open', 'connecting'].includes(chat.state.connectionState);
-  const retained = reading && previewAllowed && chat.readingTokenIsCurrent(reading.token) ? reading : null;
-  const recent = retained?.answer || (previewAllowed && chat.readingTokenIsCurrent(chat.readingToken) ? chat.recentAnswer : null);
-  useEffect(() => { if (reading && !retained) setReading(null); }, [reading, retained]);
   const searchParams = useSearchParams();
   const initialChatMode = searchParams.get('chatMode');
   const initialDingTalkConversationId = searchParams.get('c');
@@ -111,7 +81,8 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
   }, [initialChatMode]);
 
   useEffect(() => {
-    if (hydrated) savePanelState(panels);
+    // The chat hook owns the profile; this state holds the value from page load.
+    if (hydrated) savePanelState({ ...panels, hermesProfile: loadPanelState().hermesProfile });
   }, [panels, hydrated]);
 
   // Composer height setters: a number pins the box (panelState clamps +
@@ -139,11 +110,17 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
         (showSessions ? panels.sessionsWidth + dividerWidth : 0);
   const showWorkspace = canDockWorkspace && panels.workspaceOpen;
   const chatMode = panels.chatMode || 'hermes';
+  const profileLabel = chat.profiles.find(row => chat.profile ? !row.isDefault && row.name === chat.profile : row.isDefault)?.displayName || chat.profile || 'Default';
   const statusPartition = statusPartitions.find((item) => item.uiProfile === (chat.profile || ''));
   const activeSessionKey = chat.state.storedSessionId || chat.state.liveSessionId;
-  const selectedRow = chat.sessions.find(row => (row.id || row.session_id) === selectedId || row.stored_session_id === selectedId);
+  const rowId = chat.selectedSessionId || chat.state.storedSessionId;
+  const selectedRow = rowId ? chat.sessions.find(row => (row.id || row.session_id) === rowId || row.stored_session_id === rowId) : null;
   const retryRow = chat.sessions.find(row => (row.id || row.session_id) === chat.selectionRetry || row.stored_session_id === chat.selectionRetry);
-  const openingTitle = selectedRow?.title || selectedRow?.preview || 'Opening chat…';
+  const preview = chat.historyPreview;
+  const previewTitle = preview?.profile === chat.profile && preview?.storedSessionId === chat.selectedSessionId ? preview.title : '';
+  const openingTitle = selectedRow?.title || selectedRow?.preview || previewTitle || 'Opening chat…';
+  const preBind = Boolean(chat.state.switching && chat.selectedSessionId);
+  const shown = preBind && !preview ? { messages: EMPTY, tools: EMPTY, delegations: EMPTY } : chat.state;
   const taskStatus = useHermesTaskStatus(statusPartition, chat.state.taskStatusFences);
   // Live roster evidence for the opened session (subagent/background counts).
   const nativeRow = chat.nativeActivity?.[activeSessionKey] ||
@@ -171,14 +148,15 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
     <header
       aria-label="Chat controls"
       data-layout="chat-toolbar"
+      data-hermes-toolbar={chatMode === 'hermes' ? '' : undefined}
       className="flex shrink-0 flex-wrap items-center gap-x-1 border-b border-[var(--border)] bg-[var(--surface-container-low)] px-1 sm:px-2"
     >
       <NavigationButtons compact />
-      <TabsList className="h-9 shrink-0 rounded-none bg-transparent p-0">
-        <TabsTrigger className="h-8 px-1.5 sm:px-3" active={chatMode === 'hermes'} aria-pressed={chatMode === 'hermes'} onClick={() => setChatMode('hermes')}>
+      <TabsList data-chat-mode-tabs className={`${chatMode === 'hermes' ? 'h-[39px] md:h-9' : 'h-9'} shrink-0 rounded-none bg-transparent p-0`}>
+        <TabsTrigger className={`${chatMode === 'hermes' ? 'h-[39px] md:h-8' : 'h-8'} px-1.5 sm:px-3`} active={chatMode === 'hermes'} aria-pressed={chatMode === 'hermes'} onClick={() => setChatMode('hermes')}>
           Hermes
         </TabsTrigger>
-        <TabsTrigger className="h-8 px-1.5 sm:px-3" active={chatMode === 'dingtalk'} aria-pressed={chatMode === 'dingtalk'} onClick={() => setChatMode('dingtalk')}>
+        <TabsTrigger className={`${chatMode === 'hermes' ? 'h-[39px] md:h-8' : 'h-8'} px-1.5 sm:px-3`} active={chatMode === 'dingtalk'} aria-pressed={chatMode === 'dingtalk'} onClick={() => setChatMode('dingtalk')}>
           DingTalk
         </TabsTrigger>
       </TabsList>
@@ -187,7 +165,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
           <Button
             size="sm"
             variant="ghost"
-            className="h-9 shrink-0 gap-1 px-2 sm:px-3"
+            className="h-[39px] shrink-0 gap-1 px-2 sm:px-3 md:h-9"
             aria-label="Sessions"
             title="Sessions"
             onClick={() => {
@@ -211,7 +189,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
           <Button
             size="sm"
             variant="ghost"
-            className="h-9 shrink-0 gap-1 px-2 sm:px-3"
+            className="h-[39px] shrink-0 gap-1 px-2 sm:px-3 md:h-9"
             aria-label="Workspace"
             title="Workspace"
             onClick={() => {
@@ -265,7 +243,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
       data-layout="chat-frame"
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--background)]"
     >
-      {toolbar}
+      {!isPhone ? toolbar : null}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {showSessions ? (
@@ -320,32 +298,30 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             </div>
           ) : null}
           {chat.selectionRetry ? <div role="status" className="border-b px-4 py-2 text-sm">Could not open {retryRow?.title || retryRow?.preview || 'this chat'}. <button type="button" className="underline" onClick={() => { void chat.resumeSession(chat.selectionRetry).catch(() => {}); }}>Retry</button></div> : null}
-          {recent && !chat.transcriptPreview ? <div className="flex min-h-0 flex-1 flex-col">
-            <div data-layout="chat-session-header" className="flex min-h-8 shrink-0 items-center border-b border-[var(--border)] px-4 text-sm font-semibold">{preBind ? openingTitle : chat.state.title || 'Hermes Chat'}</div>
-            <RecentAnswer answer={recent} kept={Boolean(retained)} onKeep={() => setReading({ token: chat.readingToken, answer: recent })} onJump={() => setReading(null)} />
-          </div> : <>
-          {chat.transcriptPreview ? <CachedHistory preview={chat.transcriptPreview} /> : <div className="flex min-h-0 flex-1 flex-col">
           <Transcript
-            messages={preBind && !boundSelection ? [] : chat.state.messages.filter(message => !message.recovery)}
-            tools={preBind && !boundSelection ? [] : chat.state.tools}
-            delegations={preBind ? [] : chat.state.delegations}
-            title={preBind ? openingTitle : chat.state.title}
+            messages={shown.messages}
+            tools={shown.tools}
+            delegations={shown.delegations}
+            readOnly={Boolean(preview)}
+            onRewind={chat.rewindMessage}
+            rewinding={chat.rewinding}
+            // Editing and regenerating need a gateway the operator has checked, and wait until it is idle.
+            canRewind={chat.canRewrite && isOnline && chat.state.connectionState === 'open' && Boolean(chat.state.liveSessionId) &&
+              !chat.state.running && !chat.state.switching && !chat.sessionSwitching && !chat.sendBlocked &&
+              !chat.scopeDenied && !chat.restoringChat && !chat.reasoningChanging && !chat.busySubmitting}
+            title={preBind ? openingTitle : chat.state.title || preview?.title || selectedRow?.title}
+            loading={Boolean(chat.selectedSessionId || chat.sessionSwitching || chat.state.switching || (!chat.bootstrapError && !chat.state.error && ['idle', 'connecting'].includes(chat.state.connectionState)))}
             connectionState={chat.state.connectionState}
-            displayStatus={preBind ? null : displayStatus}
-            statusDetail={preBind ? '' : displayStatus.detail}
-            error={preBind ? null : chat.state.error}
-            sessionKey={
-              chat.state.liveSessionId || chat.state.storedSessionId || ''
-            }
-            opening={preBind}
+            displayStatus={displayStatus}
+            statusDetail={displayStatus.detail}
+            profileLabel={profileLabel}
+            error={chat.state.error}
+            sessionKey={`${chat.profile}:${chat.viewKey}`}
           />
-          </div>}
-          </>}
-          {!preBind && !recent ? <RecoveryPanel messages={chat.state.messages} uncertain={chat.state.hydrationUncertain} /> : null}
-          {!preBind && !recent && chat.modelConfirmation ? (
+          {chat.modelConfirmation ? (
             <ModelSwitchDialog confirmation={chat.modelConfirmation} onDecision={chat.respondToModelSwitch} />
           ) : null}
-          {!preBind && !recent ? <PromptDialogs
+          <PromptDialogs
             approval={chat.state.approval}
             clarify={chat.state.clarify}
             sudo={chat.state.sudo}
@@ -353,10 +329,11 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onApproval={chat.respondApproval}
             onClarify={chat.respondClarify}
             onSecret={chat.respondSecret}
-          /> : null}
-          <div className="shrink-0 px-4 pt-1 text-xs text-[var(--text-secondary)]" aria-label="Current profile">
-            {chat.profiles.find(row => chat.profile ? !row.isDefault && row.name === chat.profile : row.isDefault)?.displayName || chat.profile || 'Default'}
+          />
+          <div data-profile-above-toolbar className="shrink-0 px-4 pt-1 text-xs text-[var(--text-secondary)]" aria-label="Current profile">
+            {profileLabel}
           </div>
+          {isPhone ? toolbar : null}
           <div className="relative shrink-0">
           <Composer
             key={chat.attachmentOwner}
@@ -364,6 +341,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             attachmentOwner={chat.attachmentOwner}
             attachmentIsCurrent={chat.attachmentIsCurrent}
             attachmentStillOwned={chat.attachmentStillOwned}
+            onFilesDetached={chat.noteDetachedFiles}
             value={chat.draft}
             onChange={chat.updateDraft}
             onSend={chat.sendMessage}
@@ -373,8 +351,9 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
             onStop={chat.stop}
             running={chat.state.running}
             disabled={
-              Boolean(chat.bootstrapError) || Boolean(chat.state.switching) || chat.sessionSwitching || chat.unverifiedOwner || chat.reasoningChanging || Boolean(recent)
+              (Boolean(chat.bootstrapError) && !chat.sendBlocked) || chat.scopeDenied || Boolean(chat.state.switching) || chat.restoringChat || chat.rewinding || chat.sessionSwitching || chat.reasoningChanging
             }
+            sendDisabled={chat.sendBlocked}
             offline={!isOnline}
             chatState={chat.state}
             displayStatus={displayStatus}
@@ -406,7 +385,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
           </div>
         </div>
 
-        {showWorkspace && !preBind && !recent ? (
+        {showWorkspace ? (
           <>
             <div
               className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--accent-muted)]"
@@ -486,7 +465,7 @@ export default function ChatWorkspace({ chat, isOnline, statusPartitions = [], l
         </div>
       ) : null}
 
-      {mobileWorkspaceOpen && !preBind && !recent ? (
+      {mobileWorkspaceOpen ? (
         <div className="fixed inset-0 z-[60]">
           <button
             type="button"

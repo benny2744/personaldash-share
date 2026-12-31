@@ -49,6 +49,7 @@ export default isProd && process.env.PERSONALDASH_LAB_MODE !== 'true'
       swSrc: 'sw/service-worker.js',
       swDest: 'public/sw.js',
       cacheOnNavigation: true,
-      reloadOnOnline: true,
+      // Coming back online reconnects the chat; a page reload would drop its state.
+      reloadOnOnline: false,
     })(nextConfig)
   : nextConfig;

@@ -250,3 +250,42 @@ for (const ending of ['unmount', 'swap', 'recovered']) {
     } finally { instance.unmount(); [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window] = old; }
   });
 }
+
+test('coming back online replaces a socket that still looks open and resumes the chat', async () => {
+  const timers = new Map(); let id = 0, connects = 0, online; const resumes = [];
+  const old = [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window];
+  globalThis.setTimeout = (fn) => { timers.set(++id, fn); return id; };
+  globalThis.clearTimeout = (key) => timers.delete(key);
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  globalThis.window = { addEventListener(type, fn) { if (type === 'online') online = fn; }, removeEventListener() {} };
+  const rt = runtime(async () => { connects++; });
+  rt.disconnect = () => rt.emit('closed');
+  const instance = harness({ runtime: rt, getSnapshot: () => ({ storedSessionId: 'owned' }),
+    resumeSessionRef: { current: async (...args) => { resumes.push(args); } }, onConnected: async () => {} });
+  try {
+    instance.render(); await flush();
+    assert.equal(rt.connectionState, 'open');
+    online(); await flush();
+    assert.equal(connects, 2);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(resumes, [['owned', { afterDisconnect: false, reconnect: true }]]);
+  } finally { instance.unmount(); [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window] = old; }
+});
+
+test('a bootstrap denial belongs only to the runtime that produced it', async () => {
+  const old = [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window];
+  globalThis.setTimeout = () => 1;
+  globalThis.clearTimeout = () => {};
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  const pending = deferred();
+  const props = { runtime: runtime(async () => { throw Error('bootstrap failed (403)'); }), getSnapshot: () => ({}), resumeSessionRef: { current: null } };
+  const instance = harness(props);
+  try {
+    instance.render(); await flush();
+    assert.match(instance.render().bootstrapError, /403/);
+    assert.equal(instance.render({ ...props, runtime: runtime(() => pending.promise) }).bootstrapError, null);
+    await flush();
+    assert.equal(instance.render().bootstrapError, null);
+  } finally { instance.unmount(); [globalThis.setTimeout, globalThis.clearTimeout, globalThis.document, globalThis.window] = old; }
+});

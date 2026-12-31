@@ -28,7 +28,6 @@ function bundle() {
       './PromptDialogs$': stubs,
       './ModelSwitchDialog$': stubs,
       './Transcript$': path.join(__dirname, 'transcript.js'),
-      './RecoveryPanel$': stubs,
       './WorkspacePanel$': stubs,
       '@': root,
     } },

@@ -11,7 +11,9 @@ import {
   FileText,
   Image,
   Loader2,
+  Pencil,
   Presentation,
+  RotateCcw,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -131,6 +133,8 @@ function MessageBubble({
   playbackActiveId = null,
   playbackState = 'idle',
   onTogglePlayback,
+  onEdit,
+  onRegenerate,
 }) {
   const isUser = message.role === 'user';
   const isAssistant = message.role === 'assistant';
@@ -273,11 +277,40 @@ function MessageBubble({
           >
             {copyState === 'copied' ? <Check size={14} /> : <Copy size={14} />}
           </Button>
+          {onRegenerate ? (
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="h-7 w-7 text-[var(--text-muted)]"
+              onClick={() => onRegenerate(message)}
+              aria-label="Regenerate answer"
+              title="Regenerate answer"
+            >
+              <RotateCcw size={14} />
+            </Button>
+          ) : null}
           {copyState === 'error' ? (
             <span className="text-xs text-[var(--on-error-container)]">
               Copy failed — clipboard unavailable
             </span>
           ) : null}
+        </div>
+      ) : null}
+
+      {isUser && onEdit ? (
+        <div className="mt-1 flex items-center gap-1">
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="h-7 w-7 text-[var(--text-muted)]"
+            onClick={() => onEdit(message)}
+            aria-label="Edit message"
+            title="Edit message"
+          >
+            <Pencil size={14} />
+          </Button>
         </div>
       ) : null}
     </div>

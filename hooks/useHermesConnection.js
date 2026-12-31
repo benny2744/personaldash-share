@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { reconnectDelayMs } from '@/lib/hermes/reconnect';
-import { ensurePersistence, pruneIfNeeded } from '@/lib/cache/manager';
+import { ensurePersistence } from '@/lib/cache/manager';
 
 /**
  * Gateway connection lifecycle for the Hermes chat workspace.
@@ -15,7 +15,6 @@ import { ensurePersistence, pruneIfNeeded } from '@/lib/cache/manager';
  */
 export function useHermesConnection({
   runtime,
-  cacheStore,
   onConnectionState,
   onEvent,
   getSnapshot,
@@ -23,7 +22,8 @@ export function useHermesConnection({
   onConnected,
   onInitialConnecting,
 }) {
-  const [bootstrapError, setBootstrapError] = useState(null);
+  const [bootstrapFailure, setBootstrapFailure] = useState(null);
+  const bootstrapError = bootstrapFailure?.runtime === runtime ? bootstrapFailure.message : null;
 
   const reconnectTimer = useRef(null);
   const reconnectAttempt = useRef(0);
@@ -102,7 +102,7 @@ export function useHermesConnection({
       reconnectAttempt.current += 1;
       const close = runtime.lastCloseDiagnostic();
       const base = error.message || String(error);
-      setBootstrapError(close ? `${base} [${close}]` : base);
+      setBootstrapFailure({ runtime, message: close ? `${base} [${close}]` : base });
       scheduleReconnectRef.current?.();
     } finally {
       if (generation === lifecycle.current) {
@@ -134,13 +134,13 @@ export function useHermesConnection({
       await runtime.connect();
       if (generation === lifecycle.current) {
         reconnectAttempt.current = 0;
-        setBootstrapError(null);
+        setBootstrapFailure(null);
       }
     } catch (error) {
       if (generation === lifecycle.current) {
         const close = runtime.lastCloseDiagnostic();
         const base = error.message || String(error);
-        setBootstrapError(close ? `${base} [${close}]` : base);
+        setBootstrapFailure({ runtime, message: close ? `${base} [${close}]` : base });
       }
       throw error;
     }
@@ -169,7 +169,7 @@ export function useHermesConnection({
       if (connectionState === 'open') {
         recoveryIntentRef.current = null;
         reconnectAttempt.current = 0;
-        setBootstrapError(null);
+        setBootstrapFailure(null);
       }
       if (connectionState === 'closed' || connectionState === 'error') {
         if (!recoveryIntentRef.current) recoveryIntentRef.current = getSnapshotRef.current?.() || null;
@@ -185,10 +185,8 @@ export function useHermesConnection({
       onEventRef.current?.(event);
     });
 
-    // Best-effort cache housekeeping on mount: request persistent storage and
-    // run an opportunistic prune. Never blocks chat startup.
+    // Best effort and never blocks chat startup.
     ensurePersistence().catch(() => {});
-    pruneIfNeeded(cacheStore()).catch(() => {});
     reconnectNowRef.current?.();
 
     return () => {
@@ -201,7 +199,7 @@ export function useHermesConnection({
       offEvent();
       runtime.disconnect();
     };
-  }, [cacheStore, runtime]);
+  }, [runtime]);
 
   // Foreground kick: browsers throttle timers in background tabs, so a dropped
   // socket can otherwise wait out the whole backoff chain after the user
@@ -221,11 +219,24 @@ export function useHermesConnection({
     const onVisibility = () => {
       if (document.visibilityState === 'visible') kick();
     };
+    // A socket that outlived a network change can look open and be dead.
+    const onOnline = () => {
+      if (intentionalClose.current) return;
+      if (runtime.connectionState === 'open') runtime.disconnect();
+      if (reconnectTimer.current) {
+        clearTimeout(reconnectTimer.current);
+        reconnectTimer.current = null;
+      }
+      reconnectAttempt.current = 0;
+      reconnectNowRef.current?.();
+    };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', kick);
+    window.addEventListener('online', onOnline);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', kick);
+      window.removeEventListener('online', onOnline);
     };
   }, [runtime]);
 

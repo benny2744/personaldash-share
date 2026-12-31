@@ -55,6 +55,7 @@ export default function Composer({
   attachmentOwner,
   attachmentIsCurrent,
   attachmentStillOwned,
+  onFilesDetached,
   onChange,
   onSend,
   onQueue,
@@ -63,6 +64,7 @@ export default function Composer({
   onStop,
   running,
   disabled,
+  sendDisabled,
   switching,
   offline,
   chatState,
@@ -97,6 +99,10 @@ export default function Composer({
   // user's immediate badge removal is not resurrected by a slow entry callback.
   const filesRef = useRef(files);
   filesRef.current = files;
+  // Switching chats replaces this composer, and staged files go with it.
+  const onFilesDetachedRef = useRef(onFilesDetached);
+  onFilesDetachedRef.current = onFilesDetached;
+  useEffect(() => () => { if (filesRef.current.length) onFilesDetachedRef.current?.(); }, []);
   const [fileError, setFileError] = useState('');
   const [pasteError, setPasteError] = useState('');
   const pasteBlocked = Boolean(pasteError);
@@ -145,6 +151,7 @@ export default function Composer({
 
   const canSend =
     !disabled &&
+    !sendDisabled &&
     !sending &&
     !pasteBlocked &&
     !modelSwitching &&
@@ -186,7 +193,7 @@ export default function Composer({
     processing: processingFiles.length,
     recording: voiceState === 'recording',
     liveVoiceActive: Boolean(liveVoice?.active),
-    disabled: Boolean(disabled),
+    disabled: Boolean(disabled || sendDisabled),
     offline: Boolean(offline),
     pasteBlocked: Boolean(pasteBlocked),
   };

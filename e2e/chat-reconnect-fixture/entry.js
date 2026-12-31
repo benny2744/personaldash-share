@@ -1,11 +1,11 @@
 import React, { useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
-import { useHermesChat } from '../../hooks/useHermesChat';
+import { useChat } from '../../hooks/useChat';
 import ChatWorkspace from '../../components/hermes/ChatWorkspace';
 import { calls, control, protocol } from './adapters';
 
 function Fixture() {
-  const chat = useHermesChat();
+  const chat = useChat();
   useLayoutEffect(() => {
     window.fixture.chat = chat;
     window.fixture.renderCount++;

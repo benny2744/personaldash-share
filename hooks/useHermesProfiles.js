@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
  * cross-profile (profiles.list returns every profile), so it is fetched once
  * per runtime and only re-fetched if the active runtime changes or a prior
  * attempt failed. Selection state and the runtime swap itself live in the
- * facade (useHermesChat), not here.
+ * facade (useChat), not here.
  *
  * @param {{ runtime: object, ready?: boolean }} args
  *   `ready` gates enumeration until the runtime is connected.

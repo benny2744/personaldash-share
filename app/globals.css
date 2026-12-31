@@ -319,6 +319,19 @@ nav[aria-label="Main navigation"] {
   padding-bottom: 0;
 }
 
+.app-shell[data-route='chat'][data-chat-keyboard] [data-hermes-toolbar] button,
+.app-shell[data-route='chat'][data-chat-keyboard] [data-hermes-toolbar] [data-chat-mode-tabs] { max-height: 36px; }
+@media (max-width: 767px) {
+  .app-shell[data-route='chat'][data-chat-keyboard] [data-profile-above-toolbar] { display: none; }
+  .app-shell[data-route='chat'][data-chat-keyboard] [data-compact-profile] { display: block; }
+}
+@media (max-width: 767px) and (max-height: 480px) {
+  .app-shell[data-route='chat'] [data-profile-above-toolbar] { display: none; }
+  .app-shell[data-route='chat'] [data-compact-profile] { display: block; }
+  .app-shell[data-route='chat'] [data-hermes-toolbar] button,
+  .app-shell[data-route='chat'] [data-hermes-toolbar] [data-chat-mode-tabs] { max-height: 36px; }
+}
+
 /* The header retains live status when keyboard space is scarce. */
 @media (max-height: 480px) {
   .app-shell[data-route='chat'] .chat-composer {
@@ -649,3 +662,13 @@ textarea.chat-plain { line-height: 1.15; }
 .chat-markdown h3 { font-size: 1.075em; }
 .chat-markdown h4 { font-size: 1em; }
 .chat-markdown :is(pre, code) { font-family: var(--font-mono); }
+
+/* WebKit does not adjust the scroll position when a deferred row takes its real
+   height (WebKit bug 335846), so the chat lands short of the end there. Render
+   transcript rows eagerly. Unlayered so it beats the utility classes. */
+@supports (font: -apple-system-body) {
+  [data-transcript-row] {
+    content-visibility: visible;
+    contain-intrinsic-size: none;
+  }
+}
